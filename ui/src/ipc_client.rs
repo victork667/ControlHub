@@ -1,6 +1,7 @@
 use shared_types::{
-    AudioConfig, AudioDeviceState, CreateProfileParams, DeviceInfo, HealthReport, KeyboardConfig,
-    MouseConfig, ProfileSummary, RpcRequest, RpcResponse, DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
+    AudioConfig, AudioDeviceState, CreateProfileParams, DeviceInfo, GpuOcConfig, HealthReport,
+    KeyboardConfig, MouseConfig, ProfileSummary, RpcRequest, RpcResponse, TelemetrySnapshot,
+    DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -96,6 +97,35 @@ impl ServicePipeClient {
 
     pub async fn delete_profile(&self, profile_id: String) -> Result<(), IpcClientError> {
         self.send_rpc("profile.delete", serde_json::json!({ "profile_id": profile_id }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_telemetry_snapshot(&self) -> Result<TelemetrySnapshot, IpcClientError> {
+        let val = self
+            .send_rpc("telemetry.get_snapshot", serde_json::json!({}))
+            .await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn apply_gpu_oc(&self, cfg: GpuOcConfig) -> Result<String, IpcClientError> {
+        let params = serde_json::to_value(cfg).map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        let val = self.send_rpc("overclock.apply_gpu", params).await?;
+        Ok(val
+            .get("watchdog_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("idle")
+            .to_string())
+    }
+
+    pub async fn confirm_oc_stability(&self) -> Result<(), IpcClientError> {
+        self.send_rpc("overclock.confirm", serde_json::json!({}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn panic_reset_all(&self) -> Result<(), IpcClientError> {
+        self.send_rpc("overclock.panic_reset", serde_json::json!({}))
             .await?;
         Ok(())
     }

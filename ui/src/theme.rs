@@ -9,7 +9,6 @@ pub const TEXT_PRIMARY: Color = Color::from_rgb(0.945, 0.961, 0.976); // #F1F5F9
 pub const TEXT_MUTED: Color = Color::from_rgb(0.580, 0.639, 0.722); // #94A3B8
 pub const ACCENT_CYAN: Color = Color::from_rgb(0.024, 0.714, 0.831); // #06B6D4
 pub const STATUS_OK: Color = Color::from_rgb(0.133, 0.773, 0.369); // #22C55E
-#[allow(dead_code)]
 pub const STATUS_WARN: Color = Color::from_rgb(0.961, 0.620, 0.043); // #F59E0B
 pub const STATUS_ERR: Color = Color::from_rgb(0.937, 0.267, 0.267); // #EF4444
 

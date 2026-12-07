@@ -78,6 +78,78 @@ impl SqliteRepository {
         })
     }
 
+    /// Atualiza o estado persistido do `OcBootWatchdog`.
+    pub fn set_watchdog_state(
+        &self,
+        status: WatchdogStatus,
+        pending_profile_id: Option<&str>,
+        last_safe_profile_id: &str,
+    ) -> Result<(), DbError> {
+        let status_str = match status {
+            WatchdogStatus::Idle => "idle",
+            WatchdogStatus::PendingVerification => "pending_verification",
+            WatchdogStatus::Tripped => "tripped",
+        };
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        conn.execute(
+            "UPDATE watchdog_state
+             SET status = ?1,
+                 pending_profile_id = ?2,
+                 started_at = CASE WHEN ?1 = 'pending_verification' THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now') ELSE NULL END,
+                 last_safe_profile_id = ?3
+             WHERE id = 1",
+            params![status_str, pending_profile_id, last_safe_profile_id],
+        )?;
+        Ok(())
+    }
+
+    /// Persiste ou atualiza o preset de overclock de GPU para um perfil e dispositivo.
+    pub fn save_gpu_oc_preset(&self, cfg: &shared_types::GpuOcConfig) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM gpu_oc_presets WHERE profile_id = ?1 AND device_id = ?2",
+            params![cfg.profile_id, cfg.device_id],
+        )?;
+        tx.execute(
+            "INSERT INTO gpu_oc_presets (id, profile_id, device_id, core_clock_offset_mhz, mem_clock_offset_mhz, power_limit_percent, temp_limit_celsius, voltage_offset_mv, zero_rpm_enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                Uuid::new_v4().to_string(),
+                cfg.profile_id,
+                cfg.device_id,
+                cfg.core_clock_offset_mhz,
+                cfg.mem_clock_offset_mhz,
+                cfg.power_limit_percent,
+                cfg.temp_limit_celsius,
+                cfg.voltage_offset_mv,
+                i32::from(cfg.zero_rpm_enabled),
+            ],
+        )?;
+        if let Some(curve) = &cfg.fan_curve {
+            let points_json = serde_json::to_string(&curve.points).unwrap_or_else(|_| "[]".to_string());
+            tx.execute(
+                "DELETE FROM fan_curves WHERE profile_id = ?1 AND device_id = ?2 AND fan_index = ?3",
+                params![cfg.profile_id, cfg.device_id, curve.fan_index],
+            )?;
+            tx.execute(
+                "INSERT INTO fan_curves (id, profile_id, device_id, fan_index, points_json, hysteresis_celsius, step_delay_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    cfg.profile_id,
+                    cfg.device_id,
+                    curve.fan_index,
+                    points_json,
+                    curve.hysteresis_celsius,
+                    curve.step_delay_ms,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Retorna o ID do perfil ativo atualmente.
     pub fn get_active_profile_id(&self) -> Result<String, DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;

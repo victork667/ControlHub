@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shared_types::{
-    AudioConfig, CreateProfileParams, DriverBackend, HealthReport, KeyboardConfig, MouseConfig,
-    RpcErrorCode, RpcRequest, RpcResponse, MAX_IPC_FRAME_BYTES,
+    AudioConfig, CreateProfileParams, DriverBackend, GpuOcConfig, HealthReport, KeyboardConfig,
+    MouseConfig, RpcErrorCode, RpcRequest, RpcResponse, WatchdogStatus, MAX_IPC_FRAME_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -11,9 +11,13 @@ use tracing::{error, info, warn};
 
 use crate::db::repository::SqliteRepository;
 use crate::hal::audio::core_audio::CoreAudioController;
+use crate::hal::gpu::GpuDriver;
 use crate::hal::hid::keyboard::KeyboardHidDriver;
 use crate::hal::hid::mouse::MouseHidDriver;
 use crate::hal::hid::HidManager;
+use crate::safety::clamps::HardwareClampValidator;
+use crate::safety::watchdog::OcBootWatchdog;
+use crate::telemetry::collector::TelemetryCollector;
 
 /// Estado compartilhado atendido pelo servidor JSON-RPC.
 #[derive(Clone)]
@@ -22,6 +26,8 @@ pub struct ServiceState {
     pub pipe_name: String,
     pub data_dir: PathBuf,
     pub version: String,
+    pub gpu: Option<Arc<dyn GpuDriver>>,
+    pub telemetry: Arc<TelemetryCollector>,
 }
 
 /// Servidor Named Pipe JSON-RPC 2.0 com enquadramento `u32_le + UTF-8 JSON`.
@@ -110,6 +116,10 @@ pub fn dispatch_request(req: RpcRequest, state: &ServiceState) -> RpcResponse {
     match req.method.as_str() {
         "system.health" => handle_health(&req.id, state),
         "device.list" => handle_list_devices(&req.id, state),
+        "telemetry.get_snapshot" => {
+            let snap = state.telemetry.collect_snapshot();
+            RpcResponse::ok(&req.id, serde_json::to_value(snap).unwrap_or_default())
+        }
         "audio.get_state" => {
             let audio = CoreAudioController::read_state();
             RpcResponse::ok(&req.id, serde_json::to_value(audio).unwrap_or_default())
@@ -117,6 +127,9 @@ pub fn dispatch_request(req: RpcRequest, state: &ServiceState) -> RpcResponse {
         "peripheral.apply_mouse" => handle_apply_mouse(&req.id, req.params, state),
         "peripheral.apply_keyboard" => handle_apply_keyboard(&req.id, req.params, state),
         "peripheral.apply_audio" => handle_apply_audio(&req.id, req.params, state),
+        "overclock.apply_gpu" => handle_apply_gpu_oc(&req.id, req.params, state),
+        "overclock.confirm" => handle_confirm_oc(&req.id, state),
+        "overclock.panic_reset" => handle_panic_reset(&req.id, state),
         "profile.list" => handle_list_profiles(&req.id, state),
         "profile.create" => handle_create_profile(&req.id, req.params, state),
         "profile.activate" => handle_activate_profile(&req.id, req.params, state),
@@ -148,24 +161,141 @@ fn handle_health(id: &str, state: &ServiceState) -> RpcResponse {
         .get_active_profile_id()
         .unwrap_or_else(|_| crate::db::repository::STOCK_PROFILE_ID.to_string());
 
+    let mut backends = vec![DriverBackend::HidGeneric, DriverBackend::CoreAudio];
+    if let Some(gpu) = &state.gpu {
+        backends.push(gpu.info().driver_backend);
+    }
+
     let report = HealthReport {
         service_version: state.version.clone(),
         pipe_name: state.pipe_name.clone(),
         sqlite_ok,
         watchdog_status,
         active_profile_id,
-        loaded_backends: vec![DriverBackend::HidGeneric, DriverBackend::CoreAudio],
+        loaded_backends: backends,
     };
 
     RpcResponse::ok(id, serde_json::to_value(report).unwrap_or_default())
 }
 
 fn handle_list_devices(id: &str, state: &ServiceState) -> RpcResponse {
-    let devices = HidManager::enumerate_peripherals();
+    let mut devices = HidManager::enumerate_peripherals();
+    if let Some(gpu) = &state.gpu {
+        devices.push(gpu.info());
+    }
     if let Err(err) = state.repo.upsert_devices(&devices) {
         warn!(error = %err, "Falha ao persistir dispositivos enumerados");
     }
     RpcResponse::ok(id, serde_json::json!({ "devices": devices }))
+}
+
+fn handle_apply_gpu_oc(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let cfg: GpuOcConfig = match serde_json::from_value(params) {
+        Ok(c) => c,
+        Err(e) => {
+            return RpcResponse::err(
+                id,
+                RpcErrorCode::ValidationError,
+                "VALIDATION_ERROR",
+                Some(serde_json::json!({ "reason": e.to_string() })),
+            );
+        }
+    };
+
+    let Some(gpu) = &state.gpu else {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::DeviceNotFound,
+            "E_DEVICE_NOT_FOUND",
+            Some(serde_json::json!({ "device_id": cfg.device_id })),
+        );
+    };
+
+    if let Err(reason) = HardwareClampValidator::validate_gpu_oc(&cfg, &gpu.capabilities()) {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::SafetyLimitExceeded,
+            "E_SAFETY_LIMIT_EXCEEDED",
+            Some(serde_json::json!({ "reason": reason })),
+        );
+    }
+
+    if state.repo.get_watchdog_status().ok() == Some(WatchdogStatus::PendingVerification) {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::WatchdogPending,
+            "E_WATCHDOG_PENDING",
+            Some(serde_json::json!({ "remaining_seconds": 30 })),
+        );
+    }
+
+    if cfg.require_confirmation {
+        if let Err(err) = OcBootWatchdog::begin_transaction(&state.repo, &cfg.profile_id) {
+            return RpcResponse::err(
+                id,
+                RpcErrorCode::InternalError,
+                "INTERNAL_ERROR",
+                Some(serde_json::json!({ "reason": err.to_string() })),
+            );
+        }
+    }
+
+    if let Err(err) = gpu.apply_oc(&cfg) {
+        let _ = gpu.reset_to_stock();
+        let _ = OcBootWatchdog::trip_and_reset(&state.repo, "user_ui");
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::DriverIoFailure,
+            "E_DRIVER_IO_FAILURE",
+            Some(serde_json::json!({ "reason": err })),
+        );
+    }
+
+    if let Err(err) = state.repo.save_gpu_oc_preset(&cfg) {
+        warn!(error = %err, "Falha ao persistir preset GPU OC");
+    }
+
+    let status_str = if cfg.require_confirmation {
+        "pending_verification"
+    } else {
+        "idle"
+    };
+
+    RpcResponse::ok(
+        id,
+        serde_json::json!({
+            "applied": true,
+            "watchdog_status": status_str,
+            "confirm_deadline_seconds": 30
+        }),
+    )
+}
+
+fn handle_confirm_oc(id: &str, state: &ServiceState) -> RpcResponse {
+    match OcBootWatchdog::confirm_stability(&state.repo) {
+        Ok(()) => RpcResponse::ok(id, serde_json::json!({ "confirmed": true, "watchdog_status": "idle" })),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::InternalError,
+            "INTERNAL_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+fn handle_panic_reset(id: &str, state: &ServiceState) -> RpcResponse {
+    if let Some(gpu) = &state.gpu {
+        let _ = gpu.reset_to_stock();
+    }
+    match OcBootWatchdog::trip_and_reset(&state.repo, "panic_hotkey") {
+        Ok(()) => RpcResponse::ok(id, serde_json::json!({ "reset": true, "watchdog_status": "idle" })),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::InternalError,
+            "INTERNAL_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
 }
 
 fn handle_apply_mouse(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
@@ -386,41 +516,118 @@ fn handle_delete_profile(id: &str, params: serde_json::Value, state: &ServiceSta
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hal::gpu::GpuTelemetry;
+    use crate::safety::clamps::GpuCapabilities;
+    use shared_types::{DeviceInfo, DeviceKind};
     use tempfile::tempdir;
+
+    struct FailingGpu;
+    impl GpuDriver for FailingGpu {
+        fn info(&self) -> DeviceInfo {
+            DeviceInfo {
+                id: "gpu:10de:2684:0".to_string(),
+                kind: DeviceKind::Gpu,
+                vendor_id: "10de".to_string(),
+                product_id: "2684".to_string(),
+                serial_number: None,
+                display_name: "Mock GPU".to_string(),
+                driver_backend: DriverBackend::Nvapi,
+                connected: true,
+                battery_percent: None,
+                capabilities: serde_json::json!({}),
+            }
+        }
+        fn capabilities(&self) -> GpuCapabilities {
+            GpuCapabilities::default()
+        }
+        fn read_telemetry(&self) -> GpuTelemetry {
+            GpuTelemetry::default()
+        }
+        fn apply_oc(&self, _cfg: &GpuOcConfig) -> Result<(), String> {
+            Err("nvapi error -104".to_string())
+        }
+        fn reset_to_stock(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn dispatches_system_health_and_profile_crud() {
         let dir = tempdir().expect("tempdir");
         let repo = SqliteRepository::open(&dir.path().join("test.db")).expect("open");
+        let telemetry = Arc::new(TelemetryCollector::new(None));
         let state = ServiceState {
             repo,
             pipe_name: r"\\.\pipe\controlhub-test".to_string(),
             data_dir: dir.path().to_path_buf(),
             version: "0.1.0".to_string(),
+            gpu: None,
+            telemetry,
         };
 
         let health_req = RpcRequest::new("1", "system.health", serde_json::json!({}));
         let health_resp = dispatch_request(health_req, &state);
         assert!(health_resp.error.is_none());
-        let result = health_resp.result.expect("result");
-        assert_eq!(result["sqlite_ok"], true);
+        assert_eq!(health_resp.result.expect("result")["sqlite_ok"], true);
 
         let create_req = RpcRequest::new(
             "2",
             "profile.create",
             serde_json::json!({ "name": "FPS Competitivo", "description": "800 DPI + EQ" }),
         );
-        let create_resp = dispatch_request(create_req, &state);
-        assert!(create_resp.error.is_none());
-        let new_id = create_resp.result.expect("created")["id"]
+        let new_id = dispatch_request(create_req, &state).result.unwrap()["id"]
             .as_str()
             .unwrap()
             .to_string();
 
-        let act_req = RpcRequest::new("3", "profile.activate", serde_json::json!({ "profile_id": new_id }));
-        assert!(dispatch_request(act_req, &state).error.is_none());
+        assert!(dispatch_request(
+            RpcRequest::new("3", "profile.activate", serde_json::json!({ "profile_id": new_id })),
+            &state
+        )
+        .error
+        .is_none());
 
-        let del_req = RpcRequest::new("4", "profile.delete", serde_json::json!({ "profile_id": new_id }));
-        assert!(dispatch_request(del_req, &state).error.is_none());
+        assert!(dispatch_request(
+            RpcRequest::new("4", "profile.delete", serde_json::json!({ "profile_id": new_id })),
+            &state
+        )
+        .error
+        .is_none());
+    }
+
+    #[test]
+    fn rolls_back_watchdog_when_gpu_driver_fails() {
+        let dir = tempdir().expect("tempdir");
+        let repo = SqliteRepository::open(&dir.path().join("oc_fail.db")).expect("open");
+        let gpu: Arc<dyn GpuDriver> = Arc::new(FailingGpu);
+        let telemetry = Arc::new(TelemetryCollector::new(Some(gpu.clone())));
+        let state = ServiceState {
+            repo,
+            pipe_name: r"\\.\pipe\controlhub-test".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            version: "0.1.0".to_string(),
+            gpu: Some(gpu),
+            telemetry,
+        };
+
+        let req = RpcRequest::new(
+            "10",
+            "overclock.apply_gpu",
+            serde_json::json!({
+                "profile_id": "00000000-0000-4000-8000-000000000001",
+                "device_id": "gpu:10de:2684:0",
+                "core_clock_offset_mhz": 100,
+                "mem_clock_offset_mhz": 400,
+                "power_limit_percent": 110,
+                "temp_limit_celsius": 83,
+                "voltage_offset_mv": 0,
+                "zero_rpm_enabled": true,
+                "fan_curve": null,
+                "require_confirmation": true
+            }),
+        );
+        let resp = dispatch_request(req, &state);
+        assert_eq!(resp.error.unwrap().code, RpcErrorCode::DriverIoFailure as i32);
+        assert_eq!(state.repo.get_watchdog_status().unwrap(), WatchdogStatus::Idle);
     }
 }

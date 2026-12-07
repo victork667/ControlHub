@@ -1,16 +1,21 @@
-use iced::widget::{button, column, container, horizontal_space, row, text};
-use iced::{Alignment, Element, Length, Task};
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use iced::widget::{button, canvas, column, container, horizontal_space, row, text};
+use iced::{Alignment, Element, Length, Subscription, Task};
 use shared_types::{
-    AudioConfig, AudioDeviceState, DeviceInfo, DeviceKind, HealthReport, KeyboardConfig,
-    MouseConfig, ProfileSummary,
+    AudioConfig, AudioDeviceState, DeviceInfo, DeviceKind, FanCurve, GpuOcConfig, HealthReport,
+    KeyboardConfig, MouseConfig, ProfileSummary, TelemetrySnapshot,
 };
 
 use crate::ipc_client::{IpcClientError, ServicePipeClient};
 use crate::theme::{
     app_root_style, card_style, sidebar_style, ACCENT_CYAN, STATUS_ERR, STATUS_OK, TEXT_MUTED,
 };
+use crate::views::overclock_gpu::{self, OverclockGpuState};
 use crate::views::peripherals::{self, PeripheralTab, PeripheralsState};
 use crate::views::profiles::{self, ProfilesState};
+use crate::widgets::{telemetry_chart, watchdog_modal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -25,6 +30,9 @@ pub enum Route {
 pub enum Message {
     Navigate(Route),
     RefreshServiceStatus,
+    TelemetryTick,
+    TelemetryLoaded(Result<TelemetrySnapshot, IpcClientError>),
+    WatchdogSecondTick,
     HealthLoaded(Result<HealthReport, IpcClientError>),
     DevicesLoaded(Result<Vec<DeviceInfo>, IpcClientError>),
     ProfilesLoaded(Result<Vec<ProfileSummary>, IpcClientError>),
@@ -49,6 +57,17 @@ pub enum Message {
     SetEqBand(usize, f32),
     ApplyAudioConfig,
     AudioApplied(Result<AudioDeviceState, IpcClientError>),
+    SetGpuCoreOffset(i16),
+    SetGpuMemOffset(i16),
+    SetGpuPowerLimit(u8),
+    SetGpuTempLimit(u8),
+    ToggleGpuZeroRpm(bool),
+    UpdateFanCurvePoint(usize, u8, u8),
+    ApplyGpuOc,
+    GpuOcApplied(Result<String, IpcClientError>),
+    ConfirmOcStability,
+    PanicResetAll,
+    WatchdogActionDone(Result<(), IpcClientError>),
     ProfileNameChanged(String),
     ProfileDescChanged(String),
     CreateProfile,
@@ -65,7 +84,11 @@ pub struct ControlHubApp {
     devices: Vec<DeviceInfo>,
     profiles: Vec<ProfileSummary>,
     audio_state: Option<AudioDeviceState>,
+    telemetry_history: VecDeque<TelemetrySnapshot>,
+    telemetry_cache: canvas::Cache,
+    watchdog_countdown_s: Option<u8>,
     peripherals_state: PeripheralsState,
+    gpu_state: OverclockGpuState,
     profiles_state: ProfilesState,
     last_error: Option<String>,
     loading: bool,
@@ -81,13 +104,29 @@ impl ControlHubApp {
             devices: Vec::new(),
             profiles: Vec::new(),
             audio_state: None,
+            telemetry_history: VecDeque::with_capacity(300),
+            telemetry_cache: canvas::Cache::default(),
+            watchdog_countdown_s: None,
             peripherals_state: PeripheralsState::default(),
+            gpu_state: OverclockGpuState::default(),
             profiles_state: ProfilesState::default(),
             last_error: None,
             loading: true,
         };
         let task = Self::refresh_task(client);
         (app, task)
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let telemetry_sub =
+            iced::time::every(Duration::from_millis(500)).map(|_| Message::TelemetryTick);
+        if self.watchdog_countdown_s.is_some() {
+            let wd_sub =
+                iced::time::every(Duration::from_secs(1)).map(|_| Message::WatchdogSecondTick);
+            Subscription::batch([telemetry_sub, wd_sub])
+        } else {
+            telemetry_sub
+        }
     }
 
     fn refresh_task(client: ServicePipeClient) -> Task<Message> {
@@ -122,6 +161,37 @@ impl ControlHubApp {
                 self.loading = true;
                 self.last_error = None;
                 Self::refresh_task(self.client.clone())
+            }
+            Message::TelemetryTick => {
+                if self.health.is_none() {
+                    return Task::none();
+                }
+                let c = self.client.clone();
+                Task::perform(async move { c.get_telemetry_snapshot().await }, Message::TelemetryLoaded)
+            }
+            Message::TelemetryLoaded(Ok(snap)) => {
+                if self.telemetry_history.len() >= 300 {
+                    self.telemetry_history.pop_front();
+                }
+                self.telemetry_history.push_back(snap);
+                self.telemetry_cache.clear();
+                self.gpu_state.fan_cache.clear();
+                Task::none()
+            }
+            Message::TelemetryLoaded(Err(_)) => Task::none(),
+            Message::WatchdogSecondTick => {
+                if let Some(rem) = self.watchdog_countdown_s {
+                    if rem <= 1 {
+                        self.watchdog_countdown_s = None;
+                        let c = self.client.clone();
+                        return Task::perform(
+                            async move { c.panic_reset_all().await },
+                            Message::WatchdogActionDone,
+                        );
+                    }
+                    self.watchdog_countdown_s = Some(rem - 1);
+                }
+                Task::none()
             }
             Message::HealthLoaded(Ok(report)) => {
                 self.loading = false;
@@ -303,6 +373,107 @@ impl ControlHubApp {
                 self.peripherals_state.feedback = Some(format!("Erro ao aplicar áudio: {e}"));
                 Task::none()
             }
+            Message::SetGpuCoreOffset(v) => {
+                self.gpu_state.core_offset_mhz = v;
+                Task::none()
+            }
+            Message::SetGpuMemOffset(v) => {
+                self.gpu_state.mem_offset_mhz = v;
+                Task::none()
+            }
+            Message::SetGpuPowerLimit(v) => {
+                self.gpu_state.power_limit_pct = v;
+                Task::none()
+            }
+            Message::SetGpuTempLimit(v) => {
+                self.gpu_state.temp_limit_c = v;
+                Task::none()
+            }
+            Message::ToggleGpuZeroRpm(v) => {
+                self.gpu_state.zero_rpm = v;
+                Task::none()
+            }
+            Message::UpdateFanCurvePoint(idx, temp_c, duty) => {
+                if idx < self.gpu_state.fan_points.len() {
+                    let min_t = if idx == 0 {
+                        30
+                    } else {
+                        self.gpu_state.fan_points[idx - 1].temp_c + 1
+                    };
+                    let max_t = if idx + 1 >= self.gpu_state.fan_points.len() {
+                        100
+                    } else {
+                        self.gpu_state.fan_points[idx + 1].temp_c - 1
+                    };
+                    let clamped_t = temp_c.clamp(min_t, max_t.max(min_t));
+                    self.gpu_state.fan_points[idx].temp_c = clamped_t;
+                    self.gpu_state.fan_points[idx].duty_percent = duty;
+                    self.gpu_state.fan_cache.clear();
+                }
+                Task::none()
+            }
+            Message::ApplyGpuOc => {
+                let Some(gpu) = self.devices.iter().find(|d| d.kind == DeviceKind::Gpu) else {
+                    return Task::none();
+                };
+                let cfg = GpuOcConfig {
+                    profile_id: self.active_profile_id(),
+                    device_id: gpu.id.clone(),
+                    core_clock_offset_mhz: self.gpu_state.core_offset_mhz,
+                    mem_clock_offset_mhz: self.gpu_state.mem_offset_mhz,
+                    power_limit_percent: self.gpu_state.power_limit_pct,
+                    temp_limit_celsius: self.gpu_state.temp_limit_c,
+                    voltage_offset_mv: 0,
+                    zero_rpm_enabled: self.gpu_state.zero_rpm,
+                    fan_curve: Some(FanCurve {
+                        fan_index: 0,
+                        hysteresis_celsius: 3,
+                        step_delay_ms: 1000,
+                        points: self.gpu_state.fan_points.clone(),
+                    }),
+                    require_confirmation: true,
+                };
+                let c = self.client.clone();
+                Task::perform(async move { c.apply_gpu_oc(cfg).await }, Message::GpuOcApplied)
+            }
+            Message::GpuOcApplied(Ok(status)) => {
+                if status == "pending_verification" {
+                    self.watchdog_countdown_s = Some(30);
+                }
+                self.gpu_state.feedback = Some("Overclock GPU aplicado! Confirme estabilidade.".to_string());
+                Task::none()
+            }
+            Message::GpuOcApplied(Err(e)) => {
+                self.gpu_state.feedback = Some(format!("Bloqueado / Erro GPU OC: {e}"));
+                Task::none()
+            }
+            Message::ConfirmOcStability => {
+                self.watchdog_countdown_s = None;
+                let c = self.client.clone();
+                Task::perform(
+                    async move { c.confirm_oc_stability().await },
+                    Message::WatchdogActionDone,
+                )
+            }
+            Message::PanicResetAll => {
+                self.watchdog_countdown_s = None;
+                self.gpu_state.core_offset_mhz = 0;
+                self.gpu_state.mem_offset_mhz = 0;
+                self.gpu_state.power_limit_pct = 100;
+                let c = self.client.clone();
+                Task::perform(
+                    async move { c.panic_reset_all().await },
+                    Message::WatchdogActionDone,
+                )
+            }
+            Message::WatchdogActionDone(Ok(())) => {
+                self.gpu_state.feedback = Some("Estado do Watchdog atualizado!".to_string());
+                Self::refresh_task(self.client.clone())
+            }
+            Message::WatchdogActionDone(Err(e)) => {
+                self.gpu_state.feedback = Some(format!("Erro Watchdog: {e}"));
+                Task::none()
+            }
             Message::ProfileNameChanged(v) => {
                 self.profiles_state.new_name = v;
                 Task::none()
@@ -390,6 +561,8 @@ impl ControlHubApp {
         ]
         .align_y(Alignment::Center);
 
+        let live_gpu_temp = self.telemetry_history.back().and_then(|s| s.gpu_temp_c);
+
         let body: Element<'_, Message> = match self.route {
             Route::Dashboard => self.view_dashboard(),
             Route::Peripherals => peripherals::view(
@@ -397,9 +570,11 @@ impl ControlHubApp {
                 &self.devices,
                 self.audio_state.as_ref(),
             ),
-            Route::OverclockGpu => placeholder_card(
-                "Overclocking & Curva de Fan GPU (Fase 3)",
-                "Controles NVAPI / ADLX com Watchdog de 30s e curva interativa em Canvas serão conectados na Fase 3.",
+            Route::OverclockGpu => overclock_gpu::view(
+                &self.gpu_state,
+                &self.devices,
+                live_gpu_temp,
+                self.watchdog_countdown_s.is_some(),
             ),
             Route::OverclockCpu => placeholder_card(
                 "Overclocking CPU AMD SMU / Intel MSR (Fase 4)",
@@ -408,16 +583,29 @@ impl ControlHubApp {
             Route::Profiles => profiles::view(&self.profiles_state, &self.profiles),
         };
 
-        column![header, body].spacing(20).into()
+        let mut layout = column![header].spacing(16);
+        if let Some(rem) = self.watchdog_countdown_s {
+            layout = layout.push(watchdog_modal::view(rem, live_gpu_temp));
+        }
+        layout.push(body).into()
     }
 
     fn view_dashboard(&self) -> Element<'_, Message> {
+        let latest = self.telemetry_history.back();
+        let gpu_temp = latest
+            .and_then(|s| s.gpu_temp_c)
+            .map(|t| format!("{t:.1} °C"))
+            .unwrap_or_else(|| "N/D".to_string());
+        let gpu_rpm = latest
+            .and_then(|s| s.gpu_fan_rpm.first().copied())
+            .map(|r| format!("{r} RPM"))
+            .unwrap_or_else(|| "N/D".to_string());
+
         let status_card = if let Some(health) = &self.health {
             container(
                 column![
                     text("ControlHubService Conectado").size(18).color(STATUS_OK),
-                    text(format!("Versão: {} | Pipe: {}", health.service_version, health.pipe_name)),
-                    text(format!("Dispositivos USB HID detectados: {}", self.devices.len())),
+                    text(format!("Versão: {} | Dispositivos: {} | GPU Temp: {} | Fan: {}", health.service_version, self.devices.len(), gpu_temp, gpu_rpm)),
                     text(format!("SQLite WAL íntegro: {} | Watchdog: {:?}", health.sqlite_ok, health.watchdog_status)).color(TEXT_MUTED),
                 ]
                 .spacing(6),
@@ -442,7 +630,18 @@ impl ControlHubApp {
             .style(card_style)
         };
 
-        let mut dev_list = column![text("Periféricos Detectados").size(18)].spacing(8);
+        let chart_card = container(
+            column![
+                text("Telemetria Térmica GPU (Tempo Real - 500ms)").size(16),
+                telemetry_chart::view(&self.telemetry_history, &self.telemetry_cache),
+            ]
+            .spacing(8),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(card_style);
+
+        let mut dev_list = column![text("Hardware & Periféricos Detectados").size(18)].spacing(8);
         for d in &self.devices {
             dev_list = dev_list.push(
                 container(
@@ -461,7 +660,7 @@ impl ControlHubApp {
             );
         }
 
-        column![status_card, dev_list].spacing(16).into()
+        column![status_card, chart_card, dev_list].spacing(16).into()
     }
 }
 

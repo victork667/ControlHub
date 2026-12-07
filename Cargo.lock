@@ -574,6 +574,7 @@ name = "controlhub-service"
 version = "0.1.0"
 dependencies = [
  "hidapi",
+ "libloading 0.8.9",
  "rusqlite",
  "serde",
  "serde_json",

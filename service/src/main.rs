@@ -1,15 +1,21 @@
 mod db;
 mod hal;
 mod ipc;
+mod safety;
+mod telemetry;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use shared_types::DEFAULT_PIPE_NAME;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::db::repository::SqliteRepository;
+use crate::hal::gpu::{detect_primary_gpu, GpuDriver};
 use crate::ipc::pipe_server::{JsonRpcServer, ServiceState};
+use crate::safety::watchdog::OcBootWatchdog;
+use crate::telemetry::collector::TelemetryCollector;
 
 fn resolve_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("CONTROLHUB_DATA_DIR") {
@@ -41,11 +47,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(db_path = %db_path.display(), pipe_name = %pipe_name, "Iniciando ControlHubService");
 
     let repo = SqliteRepository::open(&db_path)?;
+    if let Some(restored) = OcBootWatchdog::recover_on_boot(&repo)? {
+        warn!(restored_profile = %restored, "Boot Watchdog detectou encerramento abrupto e restaurou Stock");
+    }
+
+    let gpu: Option<Arc<dyn GpuDriver>> = detect_primary_gpu().map(Arc::from);
+    let telemetry = Arc::new(TelemetryCollector::new(gpu.clone()));
+
     let server = JsonRpcServer::new(ServiceState {
         repo,
         pipe_name,
         data_dir,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        gpu,
+        telemetry,
     });
 
     tokio::select! {

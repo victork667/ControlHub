@@ -242,7 +242,22 @@ impl ControlHubApp {
             Message::HealthLoaded(Ok(report)) => {
                 self.loading = false;
                 self.last_error = None;
+                let was_offline = self.health.is_none();
                 self.health = Some(report);
+                if was_offline && self.devices.is_empty() {
+                    let c2 = self.client.clone();
+                    let c3 = self.client.clone();
+                    let c4 = self.client.clone();
+                    let c5 = self.client.clone();
+                    let c6 = self.client.clone();
+                    return Task::batch([
+                        Task::perform(async move { c2.list_devices().await }, Message::DevicesLoaded),
+                        Task::perform(async move { c3.list_profiles().await }, Message::ProfilesLoaded),
+                        Task::perform(async move { c4.get_audio_state().await }, Message::AudioStateLoaded),
+                        Task::perform(async move { c5.list_app_rules().await }, Message::AppRulesLoaded),
+                        Task::perform(async move { c6.list_audit_logs().await }, Message::AuditLogsLoaded),
+                    ]);
+                }
                 Task::none()
             }
             Message::HealthLoaded(Err(err)) => {

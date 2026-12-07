@@ -44,11 +44,15 @@ Os binários otimizados serão gerados em `target\release\`:
 - `controlhub-service.exe` (~3,4 MB)
 - `controlhub-ui.exe` (~10,5 MB)
 
-### Execução Local
-```powershell
-# Terminal 1 — Serviço
-.\target\release\controlhub-service.exe
+### Execução Local (1 Clique / Modo Portátil)
+Após o build, basta executar **`target\release\controlhub-ui.exe`** (duplo clique). Caso o `controlhub-service.exe` não esteja rodando como serviço do Windows, a própria UI inicia o `controlhub-service.exe` automaticamente em segundo plano sem abrir janela de terminal.
 
-# Terminal 2 — Interface Nativa
-.\target\release\controlhub-ui.exe
+### Instalação como Serviço Windows (Opcional — sem UAC)
+Para iniciar o `ControlHubService` automaticamente no boot do Windows (execute em PowerShell como Administrador):
+```powershell
+.\scripts\install-service.ps1
+```
+Para remover:
+```powershell
+.\scripts\uninstall-service.ps1
 ```

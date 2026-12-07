@@ -1,3 +1,6 @@
+use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use shared_types::{
     AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, CreateProfileParams,
     DeviceInfo, GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig, ProfileSummary, RpcRequest,
@@ -6,6 +9,9 @@ use shared_types::{
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ClientOptions;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static AUTO_SPAWN_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Error, Clone)]
 pub enum IpcClientError {
@@ -37,8 +43,23 @@ impl ServicePipeClient {
     }
 
     pub async fn fetch_health(&self) -> Result<HealthReport, IpcClientError> {
-        let val = self.send_rpc("system.health", serde_json::json!({})).await?;
-        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+        match self.send_rpc("system.health", serde_json::json!({})).await {
+            Ok(val) => {
+                serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+            }
+            Err(IpcClientError::ServiceUnavailable(reason)) => {
+                if !AUTO_SPAWN_ATTEMPTED.swap(true, Ordering::SeqCst)
+                    && try_spawn_sibling_service()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    let val = self.send_rpc("system.health", serde_json::json!({})).await?;
+                    return serde_json::from_value(val)
+                        .map_err(|e| IpcClientError::Protocol(e.to_string()));
+                }
+                Err(IpcClientError::ServiceUnavailable(reason))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<ProfileSummary>, IpcClientError> {
@@ -249,4 +270,21 @@ impl ServicePipeClient {
 
         Ok(resp.result.unwrap_or(serde_json::Value::Null))
     }
+}
+
+fn try_spawn_sibling_service() -> bool {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe_path.parent() else {
+        return false;
+    };
+    let service_exe = dir.join("controlhub-service.exe");
+    if !service_exe.is_file() {
+        return false;
+    }
+    std::process::Command::new(service_exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
 }

@@ -1,16 +1,17 @@
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, Path, Stroke};
-use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
+use iced::{Element, Length, Point, Rectangle, Renderer, Theme};
 use shared_types::FanCurvePoint;
 
 use crate::app::Message;
-use crate::theme::{ACCENT_CYAN, BORDER_SUBTLE, STATUS_WARN, TEXT_MUTED};
+use crate::theme::AppThemeMode;
 
 /// Editor interativo de curva de ventoinha acelerado por GPU via `iced::widget::canvas`.
 pub struct FanCurveProgram<'a> {
     pub points: &'a [FanCurvePoint],
     pub live_temp_c: Option<f32>,
     pub cache: &'a canvas::Cache,
+    pub mode: AppThemeMode,
 }
 
 #[derive(Default)]
@@ -81,31 +82,29 @@ impl<'a> canvas::Program<Message> for FanCurveProgram<'a> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
+        let t = self.mode.tokens();
         let geom = self.cache.draw(renderer, bounds.size(), |frame: &mut Frame| {
-            // Grade de fundo
             for step in 0..=4 {
                 let y = bounds.height * (step as f32 / 4.0);
                 frame.stroke(
                     &Path::line(Point::new(0.0, y), Point::new(bounds.width, y)),
-                    Stroke::default().with_color(BORDER_SUBTLE).with_width(1.0),
+                    Stroke::default().with_color(t.border).with_width(1.0),
                 );
                 let x = bounds.width * (step as f32 / 4.0);
                 frame.stroke(
                     &Path::line(Point::new(x, 0.0), Point::new(x, bounds.height)),
-                    Stroke::default().with_color(BORDER_SUBTLE).with_width(1.0),
+                    Stroke::default().with_color(t.border).with_width(1.0),
                 );
             }
 
-            // Linha da temperatura atual da GPU
             if let Some(temp) = self.live_temp_c {
                 let norm_x = ((temp - 30.0) / 70.0).clamp(0.0, 1.0) * bounds.width;
                 frame.stroke(
                     &Path::line(Point::new(norm_x, 0.0), Point::new(norm_x, bounds.height)),
-                    Stroke::default().with_color(STATUS_WARN).with_width(1.5),
+                    Stroke::default().with_color(t.status_warn).with_width(1.5),
                 );
             }
 
-            // Polilinha da curva
             if self.points.len() >= 2 {
                 let path = Path::new(|builder| {
                     let first = to_canvas_point(self.points[0], bounds);
@@ -114,18 +113,17 @@ impl<'a> canvas::Program<Message> for FanCurveProgram<'a> {
                         builder.line_to(to_canvas_point(*pt, bounds));
                     }
                 });
-                frame.stroke(&path, Stroke::default().with_color(ACCENT_CYAN).with_width(2.5));
+                frame.stroke(&path, Stroke::default().with_color(t.accent_bg).with_width(2.0));
             }
 
-            // Pontos arrastáveis
             for pt in self.points {
                 let c = to_canvas_point(*pt, bounds);
-                frame.fill(&Path::circle(c, 6.0), ACCENT_CYAN);
-                frame.fill(&Path::circle(c, 3.0), Color::WHITE);
+                frame.fill(&Path::circle(c, 6.0), t.accent_bg);
+                frame.fill(&Path::circle(c, 2.5), t.accent_fg);
                 frame.fill_text(canvas::Text {
                     content: format!("{}°C / {}%", pt.temp_c, pt.duty_percent),
-                    position: Point::new((c.x + 8.0).min(bounds.width - 75.0), (c.y - 14.0).max(4.0)),
-                    color: TEXT_MUTED,
+                    position: Point::new((c.x + 8.0).min(bounds.width - 78.0), (c.y - 14.0).max(4.0)),
+                    color: t.text_muted,
                     size: 11.0.into(),
                     ..Default::default()
                 });
@@ -140,14 +138,16 @@ pub fn view<'a>(
     points: &'a [FanCurvePoint],
     live_temp_c: Option<f32>,
     cache: &'a canvas::Cache,
+    mode: AppThemeMode,
 ) -> Element<'a, Message> {
     Canvas::new(FanCurveProgram {
         points,
         live_temp_c,
         cache,
+        mode,
     })
     .width(Length::Fill)
-    .height(220)
+    .height(210)
     .into()
 }
 

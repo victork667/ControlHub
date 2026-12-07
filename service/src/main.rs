@@ -1,0 +1,59 @@
+mod db;
+mod ipc;
+
+use std::path::PathBuf;
+
+use shared_types::DEFAULT_PIPE_NAME;
+use tracing::info;
+use tracing_subscriber::EnvFilter;
+
+use crate::db::repository::SqliteRepository;
+use crate::ipc::pipe_server::{JsonRpcServer, ServiceState};
+
+fn resolve_data_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("CONTROLHUB_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(program_data) = std::env::var("PROGRAMDATA") {
+        return PathBuf::from(program_data).join("ControlHub");
+    }
+    PathBuf::from(".").join("data")
+}
+
+fn resolve_pipe_name() -> String {
+    match std::env::var("CONTROLHUB_PIPE_NAME") {
+        Ok(name) if name.starts_with(r"\\.\pipe\") => name,
+        _ => DEFAULT_PIPE_NAME.to_string(),
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let filter = EnvFilter::try_from_env("CONTROLHUB_LOG_LEVEL")
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let data_dir = resolve_data_dir();
+    let db_path = data_dir.join("controlhub.db");
+    let pipe_name = resolve_pipe_name();
+
+    info!(db_path = %db_path.display(), pipe_name = %pipe_name, "Iniciando ControlHubService");
+
+    let repo = SqliteRepository::open(&db_path)?;
+    let server = JsonRpcServer::new(ServiceState {
+        repo,
+        pipe_name,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    });
+
+    tokio::select! {
+        res = server.run() => {
+            res?;
+        }
+        _ = tokio::signal::ctrl_c() => {
+            info!("Sinal Ctrl+C recebido; encerrando ControlHubService");
+        }
+    }
+
+    Ok(())
+}

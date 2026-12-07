@@ -1,0 +1,16 @@
+[package]
+name = "controlhub-ui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+shared-types = { path = "../shared-types" }
+iced = { version = "0.13", features = ["tokio", "canvas"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true

@@ -1,0 +1,18 @@
+mod app;
+mod ipc_client;
+mod theme;
+
+use iced::{Size, Theme};
+
+use crate::app::ControlHubApp;
+
+pub fn main() -> iced::Result {
+    iced::application("ControlHub PC", ControlHubApp::update, ControlHubApp::view)
+        .theme(|_| Theme::Dark)
+        .window(iced::window::Settings {
+            size: Size::new(1280.0, 800.0),
+            min_size: Some(Size::new(1024.0, 680.0)),
+            ..Default::default()
+        })
+        .run_with(ControlHubApp::new)
+}

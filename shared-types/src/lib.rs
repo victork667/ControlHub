@@ -1,0 +1,237 @@
+use serde::{Deserialize, Serialize};
+
+/// Named Pipe padrão para comunicação local entre `controlhub-ui` e `controlhub-service`.
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\controlhub-ipc-v1";
+
+/// Limite rígido de frame IPC (1 MiB) para prevenir alocação excessiva.
+pub const MAX_IPC_FRAME_BYTES: usize = 1_048_576;
+
+/// Categorias de dispositivos gerenciadas pelo ControlHub PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    Keyboard,
+    Mouse,
+    Headset,
+    Gpu,
+    Cpu,
+}
+
+/// Backend HAL responsável pelo dispositivo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverBackend {
+    HidQmk,
+    HidGeneric,
+    CoreAudio,
+    Nvapi,
+    Adlx,
+    Igcl,
+    AmdSmu,
+    IntelMsr,
+}
+
+/// Representação de um dispositivo detectado pelo serviço.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub kind: DeviceKind,
+    pub vendor_id: String,
+    pub product_id: String,
+    pub serial_number: Option<String>,
+    pub display_name: String,
+    pub driver_backend: DriverBackend,
+    pub connected: bool,
+    pub battery_percent: Option<u8>,
+    pub capabilities: serde_json::Value,
+}
+
+/// Perfil unificado persistido em SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub is_default: bool,
+    pub is_active: bool,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Configuração de estágios de DPI e polling rate para mouse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MouseConfig {
+    pub profile_id: String,
+    pub device_id: String,
+    pub dpi_stages: Vec<u16>,
+    pub active_stage_index: usize,
+    pub polling_rate_hz: u16,
+    pub debounce_ms: u8,
+}
+
+/// Ponto da curva de ventoinha (temperatura em °C -> duty cycle em %).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FanCurvePoint {
+    pub temp_c: u8,
+    pub duty_percent: u8,
+}
+
+/// Curva de ventoinha com histerese e atraso de degrau.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FanCurve {
+    pub fan_index: u8,
+    pub hysteresis_celsius: u8,
+    pub step_delay_ms: u16,
+    pub points: Vec<FanCurvePoint>,
+}
+
+/// Configuração de overclocking e curva térmica de GPU.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuOcConfig {
+    pub profile_id: String,
+    pub device_id: String,
+    pub core_clock_offset_mhz: i16,
+    pub mem_clock_offset_mhz: i16,
+    pub power_limit_percent: u8,
+    pub temp_limit_celsius: u8,
+    pub voltage_offset_mv: i16,
+    pub zero_rpm_enabled: bool,
+    pub fan_curve: Option<FanCurve>,
+    pub require_confirmation: bool,
+}
+
+/// Configuração de tuning/overclocking de CPU (AMD PBO2 ou Intel PL/MSR).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuOcConfig {
+    pub profile_id: String,
+    pub vendor: String,
+    pub ppt_watts: Option<u16>,
+    pub tdc_amps: Option<u16>,
+    pub edc_amps: Option<u16>,
+    pub boost_override_mhz: Option<i16>,
+    pub pl1_watts: Option<u16>,
+    pub pl2_watts: Option<u16>,
+    pub core_voltage_offset_mv: i16,
+    pub per_core_offsets: Vec<i16>,
+}
+
+/// Estado do Watchdog de estabilidade de overclock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchdogStatus {
+    Idle,
+    PendingVerification,
+    Tripped,
+}
+
+/// Snapshot de telemetria emitido pelo serviço a cada 500 ms.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    pub timestamp_ms: i64,
+    pub cpu_temp_c: Option<f32>,
+    pub cpu_power_w: Option<f32>,
+    pub cpu_avg_clock_mhz: Option<u32>,
+    pub gpu_temp_c: Option<f32>,
+    pub gpu_hotspot_c: Option<f32>,
+    pub gpu_core_clock_mhz: Option<u32>,
+    pub gpu_mem_clock_mhz: Option<u32>,
+    pub gpu_power_w: Option<f32>,
+    pub gpu_utilization_pct: Option<u8>,
+    pub gpu_fan_rpm: Vec<u32>,
+}
+
+/// Diagnóstico retornado por `system.health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub service_version: String,
+    pub pipe_name: String,
+    pub sqlite_ok: bool,
+    pub watchdog_status: WatchdogStatus,
+    pub active_profile_id: String,
+    pub loaded_backends: Vec<DriverBackend>,
+}
+
+/// Códigos de erro padronizados JSON-RPC 2.0 do ControlHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(i32)]
+pub enum RpcErrorCode {
+    ValidationError = -32602,
+    MethodNotFound = -32601,
+    InternalError = -32603,
+    DeviceNotFound = -32001,
+    SafetyLimitExceeded = -32002,
+    HardwareUnsupported = -32003,
+    WatchdogPending = -32004,
+    DriverIoFailure = -32005,
+    ServiceUnavailable = -32006,
+}
+
+/// Requisição JSON-RPC 2.0.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcRequest {
+    pub jsonrpc: String,
+    pub id: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+impl RpcRequest {
+    pub fn new(id: impl Into<String>, method: impl Into<String>, params: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id: id.into(),
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// Objeto de erro JSON-RPC 2.0.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcErrorObject {
+    pub code: i32,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+/// Resposta JSON-RPC 2.0.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub jsonrpc: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcErrorObject>,
+}
+
+impl RpcResponse {
+    pub fn ok(id: impl Into<String>, result: serde_json::Value) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id: id.into(),
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(
+        id: impl Into<String>,
+        code: RpcErrorCode,
+        message: impl Into<String>,
+        data: Option<serde_json::Value>,
+    ) -> Self {
+        Self {
+            jsonrpc: "2.0".to_string(),
+            id: id.into(),
+            result: None,
+            error: Some(RpcErrorObject {
+                code: code as i32,
+                message: message.into(),
+                data,
+            }),
+        }
+    }
+}

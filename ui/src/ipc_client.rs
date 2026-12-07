@@ -1,0 +1,110 @@
+use shared_types::{
+    HealthReport, ProfileSummary, RpcRequest, RpcResponse, DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
+};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::windows::named_pipe::ClientOptions;
+
+#[derive(Debug, Error, Clone)]
+pub enum IpcClientError {
+    #[error("serviço ControlHub indisponível ({0})")]
+    ServiceUnavailable(String),
+    #[error("erro de protocolo IPC: {0}")]
+    Protocol(String),
+    #[error("erro RPC ({code}): {message}")]
+    Rpc { code: i32, message: String },
+}
+
+/// Cliente assíncrono para comunicação com o `ControlHubService` via Named Pipe.
+#[derive(Debug, Clone)]
+pub struct ServicePipeClient {
+    pipe_name: String,
+}
+
+impl Default for ServicePipeClient {
+    fn default() -> Self {
+        Self::new(DEFAULT_PIPE_NAME)
+    }
+}
+
+impl ServicePipeClient {
+    pub fn new(pipe_name: impl Into<String>) -> Self {
+        Self {
+            pipe_name: pipe_name.into(),
+        }
+    }
+
+    pub async fn fetch_health(&self) -> Result<HealthReport, IpcClientError> {
+        let val = self.send_rpc("system.health", serde_json::json!({})).await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn list_profiles(&self) -> Result<Vec<ProfileSummary>, IpcClientError> {
+        let val = self.send_rpc("profile.list", serde_json::json!({})).await?;
+        let profiles = val
+            .get("profiles")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        serde_json::from_value(profiles).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    /// Envia uma requisição JSON-RPC 2.0 enquadrada (`u32_le + JSON`) e lê a resposta.
+    pub async fn send_rpc(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, IpcClientError> {
+        let mut client = ClientOptions::new()
+            .open(&self.pipe_name)
+            .map_err(|e| IpcClientError::ServiceUnavailable(e.to_string()))?;
+
+        let req = RpcRequest::new(uuid::Uuid::new_v4().to_string(), method, params);
+        let req_bytes =
+            serde_json::to_vec(&req).map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        let req_len = (req_bytes.len() as u32).to_le_bytes();
+
+        client
+            .write_all(&req_len)
+            .await
+            .map_err(|e| IpcClientError::ServiceUnavailable(e.to_string()))?;
+        client
+            .write_all(&req_bytes)
+            .await
+            .map_err(|e| IpcClientError::ServiceUnavailable(e.to_string()))?;
+        client
+            .flush()
+            .await
+            .map_err(|e| IpcClientError::ServiceUnavailable(e.to_string()))?;
+
+        let mut len_buf = [0u8; 4];
+        client
+            .read_exact(&mut len_buf)
+            .await
+            .map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+
+        let frame_len = u32::from_le_bytes(len_buf) as usize;
+        if frame_len == 0 || frame_len > MAX_IPC_FRAME_BYTES {
+            return Err(IpcClientError::Protocol(format!(
+                "frame inválido: {frame_len} bytes"
+            )));
+        }
+
+        let mut resp_bytes = vec![0u8; frame_len];
+        client
+            .read_exact(&mut resp_bytes)
+            .await
+            .map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+
+        let resp: RpcResponse = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+
+        if let Some(err) = resp.error {
+            return Err(IpcClientError::Rpc {
+                code: err.code,
+                message: err.message,
+            });
+        }
+
+        Ok(resp.result.unwrap_or(serde_json::Value::Null))
+    }
+}

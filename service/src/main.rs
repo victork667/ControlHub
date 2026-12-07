@@ -1,4 +1,5 @@
 mod db;
+mod hal;
 mod ipc;
 
 use std::path::PathBuf;
@@ -43,6 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = JsonRpcServer::new(ServiceState {
         repo,
         pipe_name,
+        data_dir,
         version: env!("CARGO_PKG_VERSION").to_string(),
     });
 

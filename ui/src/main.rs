@@ -1,6 +1,7 @@
 mod app;
 mod ipc_client;
 mod theme;
+mod views;
 
 use iced::{Size, Theme};
 

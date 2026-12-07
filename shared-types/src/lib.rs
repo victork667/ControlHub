@@ -69,6 +69,58 @@ pub struct MouseConfig {
     pub debounce_ms: u8,
 }
 
+/// Remapeamento de tecla por código HID Usage ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRemap {
+    pub source_usage_id: u16,
+    pub target_usage_id: u16,
+}
+
+/// Configuração de teclado (polling rate, RGB e remapeamentos).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyboardConfig {
+    pub profile_id: String,
+    pub device_id: String,
+    pub polling_rate_hz: u16,
+    pub rgb_mode: String,
+    pub rgb_color_hex: String,
+    pub brightness_pct: u8,
+    pub remaps: Vec<KeyRemap>,
+}
+
+/// Frequências padrão ISO (Hz) do equalizador paramétrico de 10 bandas.
+pub const EQ_BAND_FREQUENCIES_HZ: [u16; 10] = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+
+/// Configuração de áudio e equalizador paramétrico 10 bandas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioConfig {
+    pub profile_id: String,
+    pub master_volume_pct: u8,
+    pub master_muted: bool,
+    pub mic_volume_pct: u8,
+    pub mic_muted: bool,
+    pub sidetone_pct: u8,
+    pub eq_bands_db: [f32; 10],
+}
+
+/// Estado atual dos endpoints padrão de áudio no Windows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioDeviceState {
+    pub default_output_name: Option<String>,
+    pub default_input_name: Option<String>,
+    pub master_volume_pct: u8,
+    pub master_muted: bool,
+    pub mic_volume_pct: u8,
+    pub mic_muted: bool,
+}
+
+/// Payload para criação de novo perfil unificado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateProfileParams {
+    pub name: String,
+    pub description: String,
+}
+
 /// Ponto da curva de ventoinha (temperatura em °C -> duty cycle em %).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanCurvePoint {

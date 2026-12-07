@@ -1,5 +1,6 @@
 use shared_types::{
-    HealthReport, ProfileSummary, RpcRequest, RpcResponse, DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
+    AudioConfig, AudioDeviceState, CreateProfileParams, DeviceInfo, HealthReport, KeyboardConfig,
+    MouseConfig, ProfileSummary, RpcRequest, RpcResponse, DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -46,6 +47,57 @@ impl ServicePipeClient {
             .cloned()
             .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
         serde_json::from_value(profiles).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>, IpcClientError> {
+        let val = self.send_rpc("device.list", serde_json::json!({})).await?;
+        let devices = val
+            .get("devices")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        serde_json::from_value(devices).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn get_audio_state(&self) -> Result<AudioDeviceState, IpcClientError> {
+        let val = self.send_rpc("audio.get_state", serde_json::json!({})).await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn apply_mouse(&self, cfg: MouseConfig) -> Result<bool, IpcClientError> {
+        let params = serde_json::to_value(cfg).map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        let val = self.send_rpc("peripheral.apply_mouse", params).await?;
+        Ok(val.get("hardware_written").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    pub async fn apply_keyboard(&self, cfg: KeyboardConfig) -> Result<bool, IpcClientError> {
+        let params = serde_json::to_value(cfg).map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        let val = self.send_rpc("peripheral.apply_keyboard", params).await?;
+        Ok(val.get("hardware_written").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    pub async fn apply_audio(&self, cfg: AudioConfig) -> Result<AudioDeviceState, IpcClientError> {
+        let params = serde_json::to_value(cfg).map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        let val = self.send_rpc("peripheral.apply_audio", params).await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn create_profile(&self, name: String, description: String) -> Result<ProfileSummary, IpcClientError> {
+        let params = serde_json::to_value(CreateProfileParams { name, description })
+            .map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        let val = self.send_rpc("profile.create", params).await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn activate_profile(&self, profile_id: String) -> Result<(), IpcClientError> {
+        self.send_rpc("profile.activate", serde_json::json!({ "profile_id": profile_id }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_profile(&self, profile_id: String) -> Result<(), IpcClientError> {
+        self.send_rpc("profile.delete", serde_json::json!({ "profile_id": profile_id }))
+            .await?;
+        Ok(())
     }
 
     /// Envia uma requisição JSON-RPC 2.0 enquadrada (`u32_le + JSON`) e lê a resposta.

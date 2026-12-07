@@ -1,9 +1,10 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{Connection, OptionalExtension};
-use shared_types::{ProfileSummary, WatchdogStatus};
+use rusqlite::{params, Connection, OptionalExtension};
+use shared_types::{DeviceInfo, DeviceKind, DriverBackend, ProfileSummary, WatchdogStatus};
 use thiserror::Error;
+use uuid::Uuid;
 
 const INITIAL_MIGRATION_SQL: &str = include_str!("migrations/001_initial.sql");
 pub const STOCK_PROFILE_ID: &str = "00000000-0000-4000-8000-000000000001";
@@ -14,6 +15,8 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("falha de lock interno no repositório")]
     PoisonedLock,
+    #[error("operação inválida: {0}")]
+    InvalidOperation(String),
 }
 
 /// Repositório SQLite local em modo WAL com migrations automáticas.
@@ -112,6 +115,156 @@ impl SqliteRepository {
             profiles.push(row?);
         }
         Ok(profiles)
+    }
+
+    /// Registra ou atualiza dispositivos detectados no banco local.
+    pub fn upsert_devices(&self, devices: &[DeviceInfo]) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let tx = conn.transaction()?;
+        for dev in devices {
+            let kind = match dev.kind {
+                DeviceKind::Keyboard => "keyboard",
+                DeviceKind::Mouse => "mouse",
+                DeviceKind::Headset => "headset",
+                DeviceKind::Gpu => "gpu",
+                DeviceKind::Cpu => "cpu",
+            };
+            let backend = match dev.driver_backend {
+                DriverBackend::HidQmk => "hid_qmk",
+                DriverBackend::HidGeneric => "hid_generic",
+                DriverBackend::CoreAudio => "core_audio",
+                DriverBackend::Nvapi => "nvapi",
+                DriverBackend::Adlx => "adlx",
+                DriverBackend::Igcl => "igcl",
+                DriverBackend::AmdSmu => "amd_smu",
+                DriverBackend::IntelMsr => "intel_msr",
+            };
+            let caps = serde_json::to_string(&dev.capabilities).unwrap_or_else(|_| "{}".to_string());
+            tx.execute(
+                "INSERT INTO devices (id, kind, vendor_id, product_id, serial_number, display_name, driver_backend, capabilities_json, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                 ON CONFLICT(id) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    driver_backend = excluded.driver_backend,
+                    capabilities_json = excluded.capabilities_json,
+                    last_seen_at = excluded.last_seen_at",
+                params![dev.id, kind, dev.vendor_id, dev.product_id, dev.serial_number, dev.display_name, backend, caps],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Persiste configuração de periférico vinculada a um perfil e dispositivo.
+    pub fn save_peripheral_config(
+        &self,
+        profile_id: &str,
+        device_id: &str,
+        config_kind: &str,
+        payload_json: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO peripheral_configs (id, profile_id, device_id, config_kind, payload_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+             ON CONFLICT(profile_id, device_id, config_kind) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at",
+            params![id, profile_id, device_id, config_kind, payload_json],
+        )?;
+        Ok(())
+    }
+
+    /// Cria um novo perfil unificado.
+    pub fn create_profile(&self, name: &str, description: &str) -> Result<ProfileSummary, DbError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(DbError::InvalidOperation(
+                "nome do perfil deve ter entre 1 e 64 caracteres".to_string(),
+            ));
+        }
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let id = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO profiles (id, name, description, is_default, is_active) VALUES (?1, ?2, ?3, 0, 0)",
+            params![id, trimmed, description.trim()],
+        )?;
+        let summary = conn.query_row(
+            "SELECT id, name, description, is_default, is_active, created_at, updated_at FROM profiles WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(ProfileSummary {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    description: row.get(2)?,
+                    is_default: row.get::<_, i64>(3)? == 1,
+                    is_active: row.get::<_, i64>(4)? == 1,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                })
+            },
+        )?;
+        Ok(summary)
+    }
+
+    /// Ativa atomicamente um perfil existente (garantindo único `is_active = 1`).
+    pub fn activate_profile(&self, profile_id: &str) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let tx = conn.transaction()?;
+        let exists: Option<String> = tx
+            .query_row("SELECT id FROM profiles WHERE id = ?1", params![profile_id], |r| r.get(0))
+            .optional()?;
+        if exists.is_none() {
+            return Err(DbError::InvalidOperation(format!("perfil {profile_id} não encontrado")));
+        }
+        tx.execute("UPDATE profiles SET is_active = 0 WHERE is_active = 1", [])?;
+        tx.execute(
+            "UPDATE profiles SET is_active = 1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
+            params![profile_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove um perfil (proibido remover o perfil padrão `Stock`).
+    pub fn delete_profile(&self, profile_id: &str) -> Result<(), DbError> {
+        if profile_id == STOCK_PROFILE_ID {
+            return Err(DbError::InvalidOperation("não é permitido remover o perfil Stock".to_string()));
+        }
+        let mut conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let tx = conn.transaction()?;
+        let was_active: Option<i64> = tx
+            .query_row("SELECT is_active FROM profiles WHERE id = ?1", params![profile_id], |r| r.get(0))
+            .optional()?;
+        let Some(active_flag) = was_active else {
+            return Err(DbError::InvalidOperation(format!("perfil {profile_id} não encontrado")));
+        };
+        tx.execute("DELETE FROM profiles WHERE id = ?1", params![profile_id])?;
+        if active_flag == 1 {
+            tx.execute("UPDATE profiles SET is_active = 1 WHERE id = ?1", params![STOCK_PROFILE_ID])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Registra entrada na trilha de auditoria.
+    pub fn log_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        target_id: &str,
+        prev_json: &str,
+        new_json: &str,
+        outcome: &str,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        conn.execute(
+            "INSERT INTO audit_logs (actor, action, target_id, previous_state_json, new_state_json, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![actor, action, target_id, prev_json, new_json, outcome],
+        )?;
+        Ok(())
     }
 }
 

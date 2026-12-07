@@ -131,6 +131,17 @@ pub struct AppProfileRule {
     pub enabled: bool,
 }
 
+/// Registro da trilha de auditoria persistida em SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub timestamp: String,
+    pub actor: String,
+    pub action: String,
+    pub target_id: String,
+    pub outcome: String,
+}
+
 /// Ponto da curva de ventoinha (temperatura em °C -> duty cycle em %).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanCurvePoint {

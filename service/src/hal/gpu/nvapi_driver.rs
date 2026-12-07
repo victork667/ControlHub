@@ -19,6 +19,69 @@ const NVAPI_INITIALIZE_ID: u32 = 0x0150_E828;
 const NVAPI_ENUM_PHYSICAL_GPUS_ID: u32 = 0xE5AC_921F;
 const NVAPI_GPU_GET_THERMAL_SETTINGS_ID: u32 = 0xE364_0A56;
 const NVAPI_GPU_GET_TACH_READING_ID: u32 = 0x5F60_8315;
+const NVAPI_GPU_GET_DYNAMIC_PSTATES_INFO_EX_ID: u32 = 0x60DE_D2ED;
+const NVAPI_GPU_GET_ALL_CLOCK_FREQUENCIES_ID: u32 = 0xDCB6_16C3;
+
+type NvapiGetDynamicPstatesFn =
+    unsafe extern "C" fn(handle: *mut c_void, info: *mut NvDynamicPstatesInfoEx) -> i32;
+type NvapiGetAllClockFreqsFn =
+    unsafe extern "C" fn(handle: *mut c_void, clocks: *mut NvClockFrequencies) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvDynamicPstateUtil {
+    present: u32,
+    percentage: u32,
+}
+
+#[repr(C)]
+struct NvDynamicPstatesInfoEx {
+    version: u32,
+    flags: u32,
+    utilization: [NvDynamicPstateUtil; 8],
+}
+
+impl NvDynamicPstatesInfoEx {
+    fn new() -> Self {
+        let size = std::mem::size_of::<Self>() as u32;
+        Self {
+            version: size | (1 << 16),
+            flags: 0,
+            utilization: [NvDynamicPstateUtil {
+                present: 0,
+                percentage: 0,
+            }; 8],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvClockDomain {
+    present: u32,
+    frequency_khz: u32,
+}
+
+#[repr(C)]
+struct NvClockFrequencies {
+    version: u32,
+    clock_type: u32,
+    domain: [NvClockDomain; 32],
+}
+
+impl NvClockFrequencies {
+    fn new() -> Self {
+        let size = std::mem::size_of::<Self>() as u32;
+        Self {
+            version: size | (2 << 16),
+            clock_type: 0, // NV_GPU_CLOCK_FREQUENCIES_CURRENT_FREQ
+            domain: [NvClockDomain {
+                present: 0,
+                frequency_khz: 0,
+            }; 32],
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -62,6 +125,8 @@ pub struct NvapiDriver {
     gpu_handle: usize,
     get_thermal: Option<NvapiGetThermalSettingsFn>,
     get_tach: Option<NvapiGetTachReadingFn>,
+    get_pstates: Option<NvapiGetDynamicPstatesFn>,
+    get_clocks: Option<NvapiGetAllClockFreqsFn>,
     applied_state: Mutex<Option<GpuOcConfig>>,
 }
 
@@ -106,6 +171,20 @@ impl NvapiDriver {
                 Some(std::mem::transmute::<*const c_void, NvapiGetTachReadingFn>(tach_ptr))
             };
 
+            let pstates_ptr = query_iface(NVAPI_GPU_GET_DYNAMIC_PSTATES_INFO_EX_ID);
+            let get_pstates = if pstates_ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const c_void, NvapiGetDynamicPstatesFn>(pstates_ptr))
+            };
+
+            let clocks_ptr = query_iface(NVAPI_GPU_GET_ALL_CLOCK_FREQUENCIES_ID);
+            let get_clocks = if clocks_ptr.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const c_void, NvapiGetAllClockFreqsFn>(clocks_ptr))
+            };
+
             info!(gpu = %info.display_name, "NVAPI inicializado com sucesso");
 
             Some(Self {
@@ -115,6 +194,8 @@ impl NvapiDriver {
                 gpu_handle: handles[0] as usize,
                 get_thermal,
                 get_tach,
+                get_pstates,
+                get_clocks,
                 applied_state: Mutex::new(None),
             })
         }
@@ -147,6 +228,26 @@ impl GpuDriver for NvapiDriver {
             let status = unsafe { tach_fn(handle, &mut rpm) };
             if status == 0 {
                 telemetry.fan_rpm.push(rpm);
+            }
+        }
+
+        if let Some(pstates_fn) = self.get_pstates {
+            let mut info = NvDynamicPstatesInfoEx::new();
+            if unsafe { pstates_fn(handle, &mut info) } == 0 && info.utilization[0].present != 0 {
+                telemetry.utilization_pct = Some(info.utilization[0].percentage.min(100) as u8);
+            }
+        }
+
+        if let Some(clocks_fn) = self.get_clocks {
+            let mut clocks = NvClockFrequencies::new();
+            if unsafe { clocks_fn(handle, &mut clocks) } == 0 {
+                // Domain 0 = Graphics Core, Domain 4 = Memory
+                if clocks.domain[0].present != 0 {
+                    telemetry.core_clock_mhz = Some(clocks.domain[0].frequency_khz / 1000);
+                }
+                if clocks.domain[4].present != 0 {
+                    telemetry.mem_clock_mhz = Some(clocks.domain[4].frequency_khz / 1000);
+                }
             }
         }
 

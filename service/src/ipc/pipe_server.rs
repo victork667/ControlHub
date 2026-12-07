@@ -142,6 +142,15 @@ pub fn dispatch_request(req: RpcRequest, state: &ServiceState) -> RpcResponse {
         "profile.list_app_rules" => handle_list_app_rules(&req.id, state),
         "profile.delete_app_rule" => handle_delete_app_rule(&req.id, req.params, state),
         "profile.activate_by_app" => handle_activate_by_app(&req.id, req.params, state),
+        "audit.list" => match state.repo.list_recent_audit_logs(20) {
+            Ok(logs) => RpcResponse::ok(&req.id, serde_json::json!({ "logs": logs })),
+            Err(err) => RpcResponse::err(
+                &req.id,
+                RpcErrorCode::InternalError,
+                "INTERNAL_ERROR",
+                Some(serde_json::json!({ "reason": err.to_string() })),
+            ),
+        },
         _ => RpcResponse::err(
             &req.id,
             RpcErrorCode::MethodNotFound,

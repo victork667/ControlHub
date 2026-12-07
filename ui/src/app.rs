@@ -1,11 +1,12 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use iced::widget::{button, canvas, column, container, horizontal_space, row, text};
+use iced::widget::{button, canvas, column, container, horizontal_space, row, scrollable, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use shared_types::{
-    AppProfileRule, AudioConfig, AudioDeviceState, CpuOcConfig, DeviceInfo, DeviceKind, FanCurve,
-    GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig, ProfileSummary, TelemetrySnapshot,
+    AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, DeviceInfo,
+    DeviceKind, FanCurve, GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig, ProfileSummary,
+    TelemetrySnapshot,
 };
 
 use crate::ipc_client::{IpcClientError, ServicePipeClient};
@@ -39,6 +40,7 @@ pub enum Message {
     DevicesLoaded(Result<Vec<DeviceInfo>, IpcClientError>),
     ProfilesLoaded(Result<Vec<ProfileSummary>, IpcClientError>),
     AppRulesLoaded(Result<Vec<AppProfileRule>, IpcClientError>),
+    AuditLogsLoaded(Result<Vec<AuditLogEntry>, IpcClientError>),
     AudioStateLoaded(Result<AudioDeviceState, IpcClientError>),
     SelectPeripheralTab(PeripheralTab),
     SelectMouseDevice(String),
@@ -101,6 +103,7 @@ pub struct ControlHubApp {
     devices: Vec<DeviceInfo>,
     profiles: Vec<ProfileSummary>,
     app_rules: Vec<AppProfileRule>,
+    audit_logs: Vec<AuditLogEntry>,
     audio_state: Option<AudioDeviceState>,
     telemetry_history: VecDeque<TelemetrySnapshot>,
     telemetry_cache: canvas::Cache,
@@ -124,6 +127,7 @@ impl ControlHubApp {
             devices: Vec::new(),
             profiles: Vec::new(),
             app_rules: Vec::new(),
+            audit_logs: Vec::new(),
             audio_state: None,
             telemetry_history: VecDeque::with_capacity(300),
             telemetry_cache: canvas::Cache::default(),
@@ -157,13 +161,15 @@ impl ControlHubApp {
         let c2 = client.clone();
         let c3 = client.clone();
         let c4 = client.clone();
-        let c5 = client;
+        let c5 = client.clone();
+        let c6 = client;
         Task::batch([
             Task::perform(async move { c1.fetch_health().await }, Message::HealthLoaded),
             Task::perform(async move { c2.list_devices().await }, Message::DevicesLoaded),
             Task::perform(async move { c3.list_profiles().await }, Message::ProfilesLoaded),
             Task::perform(async move { c4.get_audio_state().await }, Message::AudioStateLoaded),
             Task::perform(async move { c5.list_app_rules().await }, Message::AppRulesLoaded),
+            Task::perform(async move { c6.list_audit_logs().await }, Message::AuditLogsLoaded),
         ])
     }
 
@@ -272,6 +278,11 @@ impl ControlHubApp {
                 Task::none()
             }
             Message::AppRulesLoaded(Err(_)) => Task::none(),
+            Message::AuditLogsLoaded(Ok(logs)) => {
+                self.audit_logs = logs;
+                Task::none()
+            }
+            Message::AuditLogsLoaded(Err(_)) => Task::none(),
             Message::AudioStateLoaded(Ok(audio)) => {
                 self.peripherals_state.master_vol_pct = audio.master_volume_pct;
                 self.peripherals_state.master_muted = audio.master_muted;
@@ -741,12 +752,27 @@ impl ControlHubApp {
             .and_then(|s| s.gpu_fan_rpm.first().copied())
             .map(|r| format!("{r} RPM"))
             .unwrap_or_else(|| "N/D".to_string());
+        let gpu_clock = latest
+            .and_then(|s| s.gpu_core_clock_mhz)
+            .map(|c| format!("{c} MHz"))
+            .unwrap_or_else(|| "N/D".to_string());
+        let gpu_util = latest
+            .and_then(|s| s.gpu_utilization_pct)
+            .map(|u| format!("{u}%"))
+            .unwrap_or_else(|| "N/D".to_string());
+        let cpu_clock = latest
+            .and_then(|s| s.cpu_avg_clock_mhz)
+            .map(|c| format!("{c} MHz"))
+            .unwrap_or_else(|| "N/D".to_string());
 
         let status_card = if let Some(health) = &self.health {
             container(
                 column![
                     text("ControlHubService Conectado").size(18).color(STATUS_OK),
-                    text(format!("Versão: {} | Dispositivos: {} | GPU Temp: {} | Fan: {}", health.service_version, self.devices.len(), gpu_temp, gpu_rpm)),
+                    text(format!(
+                        "Versão: {} | Dispositivos: {} | CPU: {} | GPU: {} ({}) | Fan: {} | Uso GPU: {}",
+                        health.service_version, self.devices.len(), cpu_clock, gpu_temp, gpu_clock, gpu_rpm, gpu_util
+                    )),
                     text(format!("SQLite WAL íntegro: {} | Watchdog: {:?}", health.sqlite_ok, health.watchdog_status)).color(TEXT_MUTED),
                 ]
                 .spacing(6),
@@ -801,7 +827,22 @@ impl ControlHubApp {
             );
         }
 
-        column![status_card, chart_card, dev_list].spacing(16).into()
+        let mut audit_list = column![text("Auditoria Recente").size(18)].spacing(6);
+        if self.audit_logs.is_empty() {
+            audit_list = audit_list.push(text("Nenhum evento registrado ainda.").size(13).color(TEXT_MUTED));
+        } else {
+            for log in self.audit_logs.iter().take(5) {
+                audit_list = audit_list.push(
+                    text(format!("[{}] {} -> {} ({})", log.timestamp, log.actor, log.action, log.outcome))
+                        .size(12)
+                        .color(TEXT_MUTED),
+                );
+            }
+        }
+
+        scrollable(column![status_card, chart_card, dev_list, audit_list].spacing(16))
+            .height(Length::Fill)
+            .into()
     }
 }
 

@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use shared_types::{
-    AppProfileRule, CpuOcConfig, DeviceInfo, DeviceKind, DriverBackend, ProfileSummary,
-    WatchdogStatus,
+    AppProfileRule, AuditLogEntry, CpuOcConfig, DeviceInfo, DeviceKind, DriverBackend,
+    ProfileSummary, WatchdogStatus,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -442,6 +442,29 @@ impl SqliteRepository {
             )
             .optional()?;
         Ok(id)
+    }
+
+    /// Lista os registros mais recentes da trilha de auditoria.
+    pub fn list_recent_audit_logs(&self, limit: usize) -> Result<Vec<AuditLogEntry>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp, actor, action, target_id, outcome FROM audit_logs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            Ok(AuditLogEntry {
+                id: row.get(0)?,
+                timestamp: row.get(1)?,
+                actor: row.get(2)?,
+                action: row.get(3)?,
+                target_id: row.get(4)?,
+                outcome: row.get(5)?,
+            })
+        })?;
+        let mut logs = Vec::new();
+        for r in rows {
+            logs.push(r?);
+        }
+        Ok(logs)
     }
 }
 

@@ -36,7 +36,11 @@ impl CpuDriver for IntelMsrDriver {
     }
 
     fn read_telemetry(&self) -> CpuTelemetry {
-        CpuTelemetry::default()
+        CpuTelemetry {
+            temp_c: None,
+            power_w: None,
+            avg_clock_mhz: crate::hal::cpu::read_windows_cpu_clock_mhz(),
+        }
     }
 
     fn apply_oc(&self, cfg: &CpuOcConfig) -> Result<(), String> {

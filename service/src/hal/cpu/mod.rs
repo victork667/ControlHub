@@ -7,6 +7,41 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ProcessorPowerInformation {
+    number: u32,
+    max_mhz: u32,
+    current_mhz: u32,
+    mhz_limit: u32,
+    max_idle_state: u32,
+    current_idle_state: u32,
+}
+
+/// Lê a frequência média atual (MHz) dos núcleos lógicos via Windows Power API.
+pub fn read_windows_cpu_clock_mhz() -> Option<u32> {
+    let count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut buf = vec![ProcessorPowerInformation::default(); count];
+    let byte_len = (buf.len() * std::mem::size_of::<ProcessorPowerInformation>()) as u32;
+    let status = unsafe {
+        CallNtPowerInformation(
+            ProcessorInformation,
+            None,
+            0,
+            Some(buf.as_mut_ptr().cast()),
+            byte_len,
+        )
+    };
+    if status.0 != 0 || buf.is_empty() {
+        return None;
+    }
+    let sum: u64 = buf.iter().map(|p| p.current_mhz as u64).sum();
+    Some((sum / buf.len() as u64) as u32)
+}
 
 use crate::hal::cpu::amd_smu::AmdSmuDriver;
 use crate::hal::cpu::intel_msr::IntelMsrDriver;

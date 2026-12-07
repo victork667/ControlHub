@@ -1,6 +1,6 @@
 use shared_types::{
-    AppProfileRule, AudioConfig, AudioDeviceState, CpuOcConfig, CreateProfileParams, DeviceInfo,
-    GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig, ProfileSummary, RpcRequest,
+    AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, CreateProfileParams,
+    DeviceInfo, GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig, ProfileSummary, RpcRequest,
     RpcResponse, TelemetrySnapshot, DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
 };
 use thiserror::Error;
@@ -179,6 +179,15 @@ impl ServicePipeClient {
             )
             .await?;
         Ok(val.get("switched").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    pub async fn list_audit_logs(&self) -> Result<Vec<AuditLogEntry>, IpcClientError> {
+        let val = self.send_rpc("audit.list", serde_json::json!({})).await?;
+        let logs = val
+            .get("logs")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        serde_json::from_value(logs).map_err(|e| IpcClientError::Protocol(e.to_string()))
     }
 
     /// Envia uma requisição JSON-RPC 2.0 enquadrada (`u32_le + JSON`) e lê a resposta.

@@ -4,17 +4,19 @@ use std::time::Duration;
 use iced::widget::{button, canvas, column, container, horizontal_space, row, text};
 use iced::{Alignment, Element, Length, Subscription, Task};
 use shared_types::{
-    AudioConfig, AudioDeviceState, DeviceInfo, DeviceKind, FanCurve, GpuOcConfig, HealthReport,
-    KeyboardConfig, MouseConfig, ProfileSummary, TelemetrySnapshot,
+    AppProfileRule, AudioConfig, AudioDeviceState, CpuOcConfig, DeviceInfo, DeviceKind, FanCurve,
+    GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig, ProfileSummary, TelemetrySnapshot,
 };
 
 use crate::ipc_client::{IpcClientError, ServicePipeClient};
 use crate::theme::{
     app_root_style, card_style, sidebar_style, ACCENT_CYAN, STATUS_ERR, STATUS_OK, TEXT_MUTED,
 };
+use crate::views::overclock_cpu::{self, OverclockCpuState};
 use crate::views::overclock_gpu::{self, OverclockGpuState};
 use crate::views::peripherals::{self, PeripheralTab, PeripheralsState};
 use crate::views::profiles::{self, ProfilesState};
+use crate::watcher::{is_panic_hotkey_pressed, ActiveWindowWatcher};
 use crate::widgets::{telemetry_chart, watchdog_modal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +38,7 @@ pub enum Message {
     HealthLoaded(Result<HealthReport, IpcClientError>),
     DevicesLoaded(Result<Vec<DeviceInfo>, IpcClientError>),
     ProfilesLoaded(Result<Vec<ProfileSummary>, IpcClientError>),
+    AppRulesLoaded(Result<Vec<AppProfileRule>, IpcClientError>),
     AudioStateLoaded(Result<AudioDeviceState, IpcClientError>),
     SelectPeripheralTab(PeripheralTab),
     SelectMouseDevice(String),
@@ -65,6 +68,15 @@ pub enum Message {
     UpdateFanCurvePoint(usize, u8, u8),
     ApplyGpuOc,
     GpuOcApplied(Result<String, IpcClientError>),
+    SetCpuPpt(u16),
+    SetCpuTdc(u16),
+    SetCpuEdc(u16),
+    SetCpuBoost(i16),
+    SetCpuPl1(u16),
+    SetCpuPl2(u16),
+    SetCpuVcoreOffset(i16),
+    ApplyCpuOc,
+    CpuOcApplied(Result<String, IpcClientError>),
     ConfirmOcStability,
     PanicResetAll,
     WatchdogActionDone(Result<(), IpcClientError>),
@@ -75,6 +87,11 @@ pub enum Message {
     ActivateProfile(String),
     DeleteProfile(String),
     ProfileMutated(Result<(), IpcClientError>),
+    RuleExeChanged(String),
+    AddAppRule,
+    DeleteAppRule(String),
+    AppRuleMutated(Result<(), IpcClientError>),
+    AutoSwitchedByApp(Result<bool, IpcClientError>),
 }
 
 pub struct ControlHubApp {
@@ -83,12 +100,15 @@ pub struct ControlHubApp {
     health: Option<HealthReport>,
     devices: Vec<DeviceInfo>,
     profiles: Vec<ProfileSummary>,
+    app_rules: Vec<AppProfileRule>,
     audio_state: Option<AudioDeviceState>,
     telemetry_history: VecDeque<TelemetrySnapshot>,
     telemetry_cache: canvas::Cache,
     watchdog_countdown_s: Option<u8>,
+    watcher: ActiveWindowWatcher,
     peripherals_state: PeripheralsState,
     gpu_state: OverclockGpuState,
+    cpu_state: OverclockCpuState,
     profiles_state: ProfilesState,
     last_error: Option<String>,
     loading: bool,
@@ -103,12 +123,15 @@ impl ControlHubApp {
             health: None,
             devices: Vec::new(),
             profiles: Vec::new(),
+            app_rules: Vec::new(),
             audio_state: None,
             telemetry_history: VecDeque::with_capacity(300),
             telemetry_cache: canvas::Cache::default(),
             watchdog_countdown_s: None,
+            watcher: ActiveWindowWatcher::default(),
             peripherals_state: PeripheralsState::default(),
             gpu_state: OverclockGpuState::default(),
+            cpu_state: OverclockCpuState::default(),
             profiles_state: ProfilesState::default(),
             last_error: None,
             loading: true,
@@ -133,12 +156,14 @@ impl ControlHubApp {
         let c1 = client.clone();
         let c2 = client.clone();
         let c3 = client.clone();
-        let c4 = client;
+        let c4 = client.clone();
+        let c5 = client;
         Task::batch([
             Task::perform(async move { c1.fetch_health().await }, Message::HealthLoaded),
             Task::perform(async move { c2.list_devices().await }, Message::DevicesLoaded),
             Task::perform(async move { c3.list_profiles().await }, Message::ProfilesLoaded),
             Task::perform(async move { c4.get_audio_state().await }, Message::AudioStateLoaded),
+            Task::perform(async move { c5.list_app_rules().await }, Message::AppRulesLoaded),
         ])
     }
 
@@ -166,8 +191,23 @@ impl ControlHubApp {
                 if self.health.is_none() {
                     return Task::none();
                 }
-                let c = self.client.clone();
-                Task::perform(async move { c.get_telemetry_snapshot().await }, Message::TelemetryLoaded)
+                if is_panic_hotkey_pressed() {
+                    return self.update(Message::PanicResetAll);
+                }
+                let mut tasks = Vec::with_capacity(2);
+                let c1 = self.client.clone();
+                tasks.push(Task::perform(
+                    async move { c1.get_telemetry_snapshot().await },
+                    Message::TelemetryLoaded,
+                ));
+                if let Some(exe) = self.watcher.poll_foreground() {
+                    let c2 = self.client.clone();
+                    tasks.push(Task::perform(
+                        async move { c2.activate_by_app(exe).await },
+                        Message::AutoSwitchedByApp,
+                    ));
+                }
+                Task::batch(tasks)
             }
             Message::TelemetryLoaded(Ok(snap)) => {
                 if self.telemetry_history.len() >= 300 {
@@ -227,6 +267,11 @@ impl ControlHubApp {
                 Task::none()
             }
             Message::ProfilesLoaded(Err(_)) => Task::none(),
+            Message::AppRulesLoaded(Ok(rules)) => {
+                self.app_rules = rules;
+                Task::none()
+            }
+            Message::AppRulesLoaded(Err(_)) => Task::none(),
             Message::AudioStateLoaded(Ok(audio)) => {
                 self.peripherals_state.master_vol_pct = audio.master_volume_pct;
                 self.peripherals_state.master_muted = audio.master_muted;
@@ -447,6 +492,68 @@ impl ControlHubApp {
                 self.gpu_state.feedback = Some(format!("Bloqueado / Erro GPU OC: {e}"));
                 Task::none()
             }
+            Message::SetCpuPpt(v) => {
+                self.cpu_state.ppt_watts = v;
+                Task::none()
+            }
+            Message::SetCpuTdc(v) => {
+                self.cpu_state.tdc_amps = v;
+                Task::none()
+            }
+            Message::SetCpuEdc(v) => {
+                self.cpu_state.edc_amps = v;
+                Task::none()
+            }
+            Message::SetCpuBoost(v) => {
+                self.cpu_state.boost_override_mhz = v;
+                Task::none()
+            }
+            Message::SetCpuPl1(v) => {
+                self.cpu_state.pl1_watts = v;
+                Task::none()
+            }
+            Message::SetCpuPl2(v) => {
+                self.cpu_state.pl2_watts = v;
+                Task::none()
+            }
+            Message::SetCpuVcoreOffset(v) => {
+                self.cpu_state.core_voltage_offset_mv = v;
+                Task::none()
+            }
+            Message::ApplyCpuOc => {
+                let vendor = self
+                    .devices
+                    .iter()
+                    .find(|d| d.kind == DeviceKind::Cpu)
+                    .and_then(|c| c.capabilities.get("vendor").and_then(|v| v.as_str()))
+                    .unwrap_or("intel")
+                    .to_string();
+                let cfg = CpuOcConfig {
+                    profile_id: self.active_profile_id(),
+                    vendor: vendor.clone(),
+                    ppt_watts: (vendor == "amd").then_some(self.cpu_state.ppt_watts),
+                    tdc_amps: (vendor == "amd").then_some(self.cpu_state.tdc_amps),
+                    edc_amps: (vendor == "amd").then_some(self.cpu_state.edc_amps),
+                    boost_override_mhz: (vendor == "amd").then_some(self.cpu_state.boost_override_mhz),
+                    pl1_watts: (vendor != "amd").then_some(self.cpu_state.pl1_watts),
+                    pl2_watts: (vendor != "amd").then_some(self.cpu_state.pl2_watts),
+                    core_voltage_offset_mv: self.cpu_state.core_voltage_offset_mv,
+                    per_core_offsets: Vec::new(),
+                };
+                let c = self.client.clone();
+                Task::perform(async move { c.apply_cpu_oc(cfg).await }, Message::CpuOcApplied)
+            }
+            Message::CpuOcApplied(Ok(status)) => {
+                if status == "pending_verification" {
+                    self.watchdog_countdown_s = Some(30);
+                }
+                self.cpu_state.feedback = Some("Overclock CPU aplicado! Confirme estabilidade.".to_string());
+                Task::none()
+            }
+            Message::CpuOcApplied(Err(e)) => {
+                self.cpu_state.feedback = Some(format!("Bloqueado / Erro CPU OC: {e}"));
+                Task::none()
+            }
             Message::ConfirmOcStability => {
                 self.watchdog_countdown_s = None;
                 let c = self.client.clone();
@@ -460,6 +567,8 @@ impl ControlHubApp {
                 self.gpu_state.core_offset_mhz = 0;
                 self.gpu_state.mem_offset_mhz = 0;
                 self.gpu_state.power_limit_pct = 100;
+                self.cpu_state.core_voltage_offset_mv = 0;
+                self.cpu_state.boost_override_mhz = 0;
                 let c = self.client.clone();
                 Task::perform(
                     async move { c.panic_reset_all().await },
@@ -515,6 +624,37 @@ impl ControlHubApp {
                 self.profiles_state.feedback = Some(format!("Erro no perfil: {e}"));
                 Task::none()
             }
+            Message::RuleExeChanged(v) => {
+                self.profiles_state.new_rule_exe = v;
+                Task::none()
+            }
+            Message::AddAppRule => {
+                let exe = self.profiles_state.new_rule_exe.clone();
+                let pid = self.active_profile_id();
+                let c = self.client.clone();
+                Task::perform(
+                    async move { c.add_app_rule(pid, exe).await.map(|_| ()) },
+                    Message::AppRuleMutated,
+                )
+            }
+            Message::DeleteAppRule(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.delete_app_rule(id).await }, Message::AppRuleMutated)
+            }
+            Message::AppRuleMutated(Ok(())) => {
+                self.profiles_state.new_rule_exe.clear();
+                let c = self.client.clone();
+                Task::perform(async move { c.list_app_rules().await }, Message::AppRulesLoaded)
+            }
+            Message::AppRuleMutated(Err(e)) => {
+                self.profiles_state.feedback = Some(format!("Erro na regra: {e}"));
+                Task::none()
+            }
+            Message::AutoSwitchedByApp(Ok(true)) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.list_profiles().await }, Message::ProfilesLoaded)
+            }
+            Message::AutoSwitchedByApp(_) => Task::none(),
         }
     }
 
@@ -522,7 +662,7 @@ impl ControlHubApp {
         let sidebar = container(
             column![
                 text("ControlHub PC").size(22).color(ACCENT_CYAN),
-                text("Rust Nativo v0.1").size(12).color(TEXT_MUTED),
+                text("Rust Nativo v0.1 (Ctrl+Shift+Alt+R)").size(11).color(TEXT_MUTED),
                 nav_button("Dashboard", Route::Dashboard, self.route),
                 nav_button("Periféricos", Route::Peripherals, self.route),
                 nav_button("Overclock GPU", Route::OverclockGpu, self.route),
@@ -576,11 +716,12 @@ impl ControlHubApp {
                 live_gpu_temp,
                 self.watchdog_countdown_s.is_some(),
             ),
-            Route::OverclockCpu => placeholder_card(
-                "Overclocking CPU AMD SMU / Intel MSR (Fase 4)",
-                "Tuning seguro via PawnIO com limites rígidos será conectado na Fase 4.",
+            Route::OverclockCpu => overclock_cpu::view(
+                &self.cpu_state,
+                &self.devices,
+                self.watchdog_countdown_s.is_some(),
             ),
-            Route::Profiles => profiles::view(&self.profiles_state, &self.profiles),
+            Route::Profiles => profiles::view(&self.profiles_state, &self.profiles, &self.app_rules),
         };
 
         let mut layout = column![header].spacing(16);
@@ -669,14 +810,6 @@ fn nav_button(label: &str, target: Route, active: Route) -> Element<'_, Message>
     button(text(format!("{prefix}{label}")))
         .width(Length::Fill)
         .on_press(Message::Navigate(target))
-        .into()
-}
-
-fn placeholder_card<'a>(title: &'a str, body: &'a str) -> Element<'a, Message> {
-    container(column![text(title).size(18), text(body).color(TEXT_MUTED)].spacing(8))
-        .padding(16)
-        .width(Length::Fill)
-        .style(card_style)
         .into()
 }
 

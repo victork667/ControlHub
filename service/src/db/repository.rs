@@ -2,7 +2,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
-use shared_types::{DeviceInfo, DeviceKind, DriverBackend, ProfileSummary, WatchdogStatus};
+use shared_types::{
+    AppProfileRule, CpuOcConfig, DeviceInfo, DeviceKind, DriverBackend, ProfileSummary,
+    WatchdogStatus,
+};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -337,6 +340,108 @@ impl SqliteRepository {
             params![actor, action, target_id, prev_json, new_json, outcome],
         )?;
         Ok(())
+    }
+
+    /// Persiste preset de overclock de CPU para um perfil.
+    pub fn save_cpu_oc_preset(&self, cfg: &CpuOcConfig) -> Result<(), DbError> {
+        let mut conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM cpu_oc_presets WHERE profile_id = ?1",
+            params![cfg.profile_id],
+        )?;
+        let per_core_json =
+            serde_json::to_string(&cfg.per_core_offsets).unwrap_or_else(|_| "[]".to_string());
+        tx.execute(
+            "INSERT INTO cpu_oc_presets (id, profile_id, vendor, ppt_watts, tdc_amps, edc_amps, boost_override_mhz, pl1_watts, pl2_watts, core_voltage_offset_mv, per_core_offsets_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                Uuid::new_v4().to_string(),
+                cfg.profile_id,
+                cfg.vendor,
+                cfg.ppt_watts,
+                cfg.tdc_amps,
+                cfg.edc_amps,
+                cfg.boost_override_mhz,
+                cfg.pl1_watts,
+                cfg.pl2_watts,
+                cfg.core_voltage_offset_mv,
+                per_core_json,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Adiciona regra de vinculação de executável `.exe` a um perfil.
+    pub fn add_app_rule(
+        &self,
+        profile_id: &str,
+        executable_name: &str,
+    ) -> Result<AppProfileRule, DbError> {
+        let clean = executable_name.trim().to_ascii_lowercase();
+        if clean.is_empty() {
+            return Err(DbError::InvalidOperation(
+                "executable_name não pode ser vazio".to_string(),
+            ));
+        }
+        let id = Uuid::new_v4().to_string();
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        conn.execute(
+            "INSERT INTO app_profile_rules (id, profile_id, executable_name, priority, enabled)
+             VALUES (?1, ?2, ?3, 10, 1)",
+            params![id, profile_id, clean],
+        )?;
+        Ok(AppProfileRule {
+            id,
+            profile_id: profile_id.to_string(),
+            executable_name: clean,
+            priority: 10,
+            enabled: true,
+        })
+    }
+
+    /// Lista regras de vinculação por executável.
+    pub fn list_app_rules(&self) -> Result<Vec<AppProfileRule>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, profile_id, executable_name, priority, enabled FROM app_profile_rules ORDER BY priority DESC, executable_name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(AppProfileRule {
+                id: row.get(0)?,
+                profile_id: row.get(1)?,
+                executable_name: row.get(2)?,
+                priority: row.get(3)?,
+                enabled: row.get::<_, i64>(4)? == 1,
+            })
+        })?;
+        let mut rules = Vec::new();
+        for r in rows {
+            rules.push(r?);
+        }
+        Ok(rules)
+    }
+
+    /// Remove uma regra de aplicativo pelo ID.
+    pub fn delete_app_rule(&self, rule_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        conn.execute("DELETE FROM app_profile_rules WHERE id = ?1", params![rule_id])?;
+        Ok(())
+    }
+
+    /// Resolve o `profile_id` vinculado a um executável em foco.
+    pub fn find_profile_for_executable(&self, executable_name: &str) -> Result<Option<String>, DbError> {
+        let clean = executable_name.trim().to_ascii_lowercase();
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT profile_id FROM app_profile_rules WHERE lower(executable_name) = ?1 AND enabled = 1 ORDER BY priority DESC LIMIT 1",
+                params![clean],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(id)
     }
 }
 

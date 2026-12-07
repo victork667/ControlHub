@@ -1,7 +1,7 @@
 use shared_types::{
-    AudioConfig, AudioDeviceState, CreateProfileParams, DeviceInfo, GpuOcConfig, HealthReport,
-    KeyboardConfig, MouseConfig, ProfileSummary, RpcRequest, RpcResponse, TelemetrySnapshot,
-    DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
+    AppProfileRule, AudioConfig, AudioDeviceState, CpuOcConfig, CreateProfileParams, DeviceInfo,
+    GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig, ProfileSummary, RpcRequest,
+    RpcResponse, TelemetrySnapshot, DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -128,6 +128,57 @@ impl ServicePipeClient {
         self.send_rpc("overclock.panic_reset", serde_json::json!({}))
             .await?;
         Ok(())
+    }
+
+    pub async fn apply_cpu_oc(&self, cfg: CpuOcConfig) -> Result<String, IpcClientError> {
+        let params = serde_json::to_value(cfg).map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        let val = self.send_rpc("overclock.apply_cpu", params).await?;
+        Ok(val
+            .get("watchdog_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("idle")
+            .to_string())
+    }
+
+    pub async fn list_app_rules(&self) -> Result<Vec<AppProfileRule>, IpcClientError> {
+        let val = self
+            .send_rpc("profile.list_app_rules", serde_json::json!({}))
+            .await?;
+        let rules = val
+            .get("rules")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        serde_json::from_value(rules).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn add_app_rule(
+        &self,
+        profile_id: String,
+        executable_name: String,
+    ) -> Result<AppProfileRule, IpcClientError> {
+        let val = self
+            .send_rpc(
+                "profile.add_app_rule",
+                serde_json::json!({ "profile_id": profile_id, "executable_name": executable_name }),
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn delete_app_rule(&self, rule_id: String) -> Result<(), IpcClientError> {
+        self.send_rpc("profile.delete_app_rule", serde_json::json!({ "rule_id": rule_id }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn activate_by_app(&self, executable_name: String) -> Result<bool, IpcClientError> {
+        let val = self
+            .send_rpc(
+                "profile.activate_by_app",
+                serde_json::json!({ "executable_name": executable_name }),
+            )
+            .await?;
+        Ok(val.get("switched").and_then(|v| v.as_bool()).unwrap_or(false))
     }
 
     /// Envia uma requisição JSON-RPC 2.0 enquadrada (`u32_le + JSON`) e lê a resposta.

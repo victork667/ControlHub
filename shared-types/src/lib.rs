@@ -121,6 +121,16 @@ pub struct CreateProfileParams {
     pub description: String,
 }
 
+/// Regra de troca automática de perfil por executável em foco.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppProfileRule {
+    pub id: String,
+    pub profile_id: String,
+    pub executable_name: String,
+    pub priority: i32,
+    pub enabled: bool,
+}
+
 /// Ponto da curva de ventoinha (temperatura em °C -> duty cycle em %).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FanCurvePoint {

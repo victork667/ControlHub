@@ -2,8 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shared_types::{
-    AudioConfig, CreateProfileParams, DriverBackend, GpuOcConfig, HealthReport, KeyboardConfig,
-    MouseConfig, RpcErrorCode, RpcRequest, RpcResponse, WatchdogStatus, MAX_IPC_FRAME_BYTES,
+    AudioConfig, CpuOcConfig, CreateProfileParams, DriverBackend, GpuOcConfig, HealthReport,
+    KeyboardConfig, MouseConfig, RpcErrorCode, RpcRequest, RpcResponse, WatchdogStatus,
+    MAX_IPC_FRAME_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -11,6 +12,7 @@ use tracing::{error, info, warn};
 
 use crate::db::repository::SqliteRepository;
 use crate::hal::audio::core_audio::CoreAudioController;
+use crate::hal::cpu::CpuDriver;
 use crate::hal::gpu::GpuDriver;
 use crate::hal::hid::keyboard::KeyboardHidDriver;
 use crate::hal::hid::mouse::MouseHidDriver;
@@ -27,6 +29,7 @@ pub struct ServiceState {
     pub data_dir: PathBuf,
     pub version: String,
     pub gpu: Option<Arc<dyn GpuDriver>>,
+    pub cpu: Option<Arc<dyn CpuDriver>>,
     pub telemetry: Arc<TelemetryCollector>,
 }
 
@@ -128,12 +131,17 @@ pub fn dispatch_request(req: RpcRequest, state: &ServiceState) -> RpcResponse {
         "peripheral.apply_keyboard" => handle_apply_keyboard(&req.id, req.params, state),
         "peripheral.apply_audio" => handle_apply_audio(&req.id, req.params, state),
         "overclock.apply_gpu" => handle_apply_gpu_oc(&req.id, req.params, state),
+        "overclock.apply_cpu" => handle_apply_cpu_oc(&req.id, req.params, state),
         "overclock.confirm" => handle_confirm_oc(&req.id, state),
         "overclock.panic_reset" => handle_panic_reset(&req.id, state),
         "profile.list" => handle_list_profiles(&req.id, state),
         "profile.create" => handle_create_profile(&req.id, req.params, state),
         "profile.activate" => handle_activate_profile(&req.id, req.params, state),
         "profile.delete" => handle_delete_profile(&req.id, req.params, state),
+        "profile.add_app_rule" => handle_add_app_rule(&req.id, req.params, state),
+        "profile.list_app_rules" => handle_list_app_rules(&req.id, state),
+        "profile.delete_app_rule" => handle_delete_app_rule(&req.id, req.params, state),
+        "profile.activate_by_app" => handle_activate_by_app(&req.id, req.params, state),
         _ => RpcResponse::err(
             &req.id,
             RpcErrorCode::MethodNotFound,
@@ -165,6 +173,9 @@ fn handle_health(id: &str, state: &ServiceState) -> RpcResponse {
     if let Some(gpu) = &state.gpu {
         backends.push(gpu.info().driver_backend);
     }
+    if let Some(cpu) = &state.cpu {
+        backends.push(cpu.info().driver_backend);
+    }
 
     let report = HealthReport {
         service_version: state.version.clone(),
@@ -182,6 +193,9 @@ fn handle_list_devices(id: &str, state: &ServiceState) -> RpcResponse {
     let mut devices = HidManager::enumerate_peripherals();
     if let Some(gpu) = &state.gpu {
         devices.push(gpu.info());
+    }
+    if let Some(cpu) = &state.cpu {
+        devices.push(cpu.info());
     }
     if let Err(err) = state.repo.upsert_devices(&devices) {
         warn!(error = %err, "Falha ao persistir dispositivos enumerados");
@@ -287,6 +301,9 @@ fn handle_panic_reset(id: &str, state: &ServiceState) -> RpcResponse {
     if let Some(gpu) = &state.gpu {
         let _ = gpu.reset_to_stock();
     }
+    if let Some(cpu) = &state.cpu {
+        let _ = cpu.reset_to_stock();
+    }
     match OcBootWatchdog::trip_and_reset(&state.repo, "panic_hotkey") {
         Ok(()) => RpcResponse::ok(id, serde_json::json!({ "reset": true, "watchdog_status": "idle" })),
         Err(err) => RpcResponse::err(
@@ -296,6 +313,86 @@ fn handle_panic_reset(id: &str, state: &ServiceState) -> RpcResponse {
             Some(serde_json::json!({ "reason": err.to_string() })),
         ),
     }
+}
+
+fn handle_apply_cpu_oc(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let cfg: CpuOcConfig = match serde_json::from_value(params) {
+        Ok(c) => c,
+        Err(e) => {
+            return RpcResponse::err(
+                id,
+                RpcErrorCode::ValidationError,
+                "VALIDATION_ERROR",
+                Some(serde_json::json!({ "reason": e.to_string() })),
+            );
+        }
+    };
+
+    if let Err(reason) = HardwareClampValidator::validate_cpu_oc(&cfg) {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::SafetyLimitExceeded,
+            "E_SAFETY_LIMIT_EXCEEDED",
+            Some(serde_json::json!({ "reason": reason })),
+        );
+    }
+
+    let Some(cpu) = &state.cpu else {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::DeviceNotFound,
+            "E_DEVICE_NOT_FOUND",
+            None,
+        );
+    };
+
+    if !cpu.is_pawnio_available() {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::HardwareUnsupported,
+            "E_HARDWARE_UNSUPPORTED",
+            Some(serde_json::json!({ "reason": r"Driver PawnIO não detectado (\\.\PawnIO)" })),
+        );
+    }
+
+    if state.repo.get_watchdog_status().ok() == Some(WatchdogStatus::PendingVerification) {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::WatchdogPending,
+            "E_WATCHDOG_PENDING",
+            Some(serde_json::json!({ "remaining_seconds": 30 })),
+        );
+    }
+
+    if let Err(err) = OcBootWatchdog::begin_transaction(&state.repo, &cfg.profile_id) {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::InternalError,
+            "INTERNAL_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        );
+    }
+
+    if let Err(err) = cpu.apply_oc(&cfg) {
+        let _ = cpu.reset_to_stock();
+        let _ = OcBootWatchdog::trip_and_reset(&state.repo, "user_ui");
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::DriverIoFailure,
+            "E_DRIVER_IO_FAILURE",
+            Some(serde_json::json!({ "reason": err })),
+        );
+    }
+
+    let _ = state.repo.save_cpu_oc_preset(&cfg);
+    RpcResponse::ok(
+        id,
+        serde_json::json!({
+            "applied": true,
+            "watchdog_status": "pending_verification",
+            "confirm_deadline_seconds": 30
+        }),
+    )
 }
 
 fn handle_apply_mouse(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
@@ -513,6 +610,105 @@ fn handle_delete_profile(id: &str, params: serde_json::Value, state: &ServiceSta
     }
 }
 
+fn handle_add_app_rule(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let Some(profile_id) = params.get("profile_id").and_then(|v| v.as_str()) else {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "field": "profile_id" })),
+        );
+    };
+    let Some(exe) = params.get("executable_name").and_then(|v| v.as_str()) else {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "field": "executable_name" })),
+        );
+    };
+    match state.repo.add_app_rule(profile_id, exe) {
+        Ok(rule) => RpcResponse::ok(id, serde_json::to_value(rule).unwrap_or_default()),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+fn handle_list_app_rules(id: &str, state: &ServiceState) -> RpcResponse {
+    match state.repo.list_app_rules() {
+        Ok(rules) => RpcResponse::ok(id, serde_json::json!({ "rules": rules })),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::InternalError,
+            "INTERNAL_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+fn handle_delete_app_rule(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let Some(rule_id) = params.get("rule_id").and_then(|v| v.as_str()) else {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "field": "rule_id" })),
+        );
+    };
+    match state.repo.delete_app_rule(rule_id) {
+        Ok(()) => RpcResponse::ok(id, serde_json::json!({ "deleted": true })),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::InternalError,
+            "INTERNAL_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+fn handle_activate_by_app(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let Some(exe) = params.get("executable_name").and_then(|v| v.as_str()) else {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "field": "executable_name" })),
+        );
+    };
+    match state.repo.find_profile_for_executable(exe) {
+        Ok(Some(profile_id)) => {
+            if let Err(err) = state.repo.activate_profile(&profile_id) {
+                return RpcResponse::err(
+                    id,
+                    RpcErrorCode::InternalError,
+                    "INTERNAL_ERROR",
+                    Some(serde_json::json!({ "reason": err.to_string() })),
+                );
+            }
+            let _ = state.repo.log_audit(
+                "auto_watcher",
+                "profile.activate_by_app",
+                &profile_id,
+                "{}",
+                &serde_json::json!({ "executable": exe }).to_string(),
+                "success",
+            );
+            RpcResponse::ok(id, serde_json::json!({ "switched": true, "profile_id": profile_id }))
+        }
+        Ok(None) => RpcResponse::ok(id, serde_json::json!({ "switched": false })),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::InternalError,
+            "INTERNAL_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,13 +751,14 @@ mod tests {
     fn dispatches_system_health_and_profile_crud() {
         let dir = tempdir().expect("tempdir");
         let repo = SqliteRepository::open(&dir.path().join("test.db")).expect("open");
-        let telemetry = Arc::new(TelemetryCollector::new(None));
+        let telemetry = Arc::new(TelemetryCollector::new(None, None));
         let state = ServiceState {
             repo,
             pipe_name: r"\\.\pipe\controlhub-test".to_string(),
             data_dir: dir.path().to_path_buf(),
             version: "0.1.0".to_string(),
             gpu: None,
+            cpu: None,
             telemetry,
         };
 
@@ -600,13 +797,14 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let repo = SqliteRepository::open(&dir.path().join("oc_fail.db")).expect("open");
         let gpu: Arc<dyn GpuDriver> = Arc::new(FailingGpu);
-        let telemetry = Arc::new(TelemetryCollector::new(Some(gpu.clone())));
+        let telemetry = Arc::new(TelemetryCollector::new(Some(gpu.clone()), None));
         let state = ServiceState {
             repo,
             pipe_name: r"\\.\pipe\controlhub-test".to_string(),
             data_dir: dir.path().to_path_buf(),
             version: "0.1.0".to_string(),
             gpu: Some(gpu),
+            cpu: None,
             telemetry,
         };
 
@@ -629,5 +827,54 @@ mod tests {
         let resp = dispatch_request(req, &state);
         assert_eq!(resp.error.unwrap().code, RpcErrorCode::DriverIoFailure as i32);
         assert_eq!(state.repo.get_watchdog_status().unwrap(), WatchdogStatus::Idle);
+    }
+
+    #[test]
+    fn degrades_gracefully_on_cpu_oc_when_pawnio_missing() {
+        use crate::hal::cpu::{amd_smu::AmdSmuDriver, CpuDriver};
+        let dir = tempdir().expect("tempdir");
+        let repo = SqliteRepository::open(&dir.path().join("cpu_nopawn.db")).expect("open");
+        let cpu_info = DeviceInfo {
+            id: "cpu:1022:0000:0".to_string(),
+            kind: DeviceKind::Cpu,
+            vendor_id: "1022".to_string(),
+            product_id: "0000".to_string(),
+            serial_number: None,
+            display_name: "AMD Ryzen 7".to_string(),
+            driver_backend: DriverBackend::AmdSmu,
+            connected: true,
+            battery_percent: None,
+            capabilities: serde_json::json!({}),
+        };
+        let cpu: Arc<dyn CpuDriver> = Arc::new(AmdSmuDriver::new(cpu_info, false));
+        let telemetry = Arc::new(TelemetryCollector::new(None, Some(cpu.clone())));
+        let state = ServiceState {
+            repo,
+            pipe_name: r"\\.\pipe\controlhub-test".to_string(),
+            data_dir: dir.path().to_path_buf(),
+            version: "0.1.0".to_string(),
+            gpu: None,
+            cpu: Some(cpu),
+            telemetry,
+        };
+
+        let req = RpcRequest::new(
+            "11",
+            "overclock.apply_cpu",
+            serde_json::json!({
+                "profile_id": "00000000-0000-4000-8000-000000000001",
+                "vendor": "amd",
+                "ppt_watts": 120,
+                "tdc_amps": 85,
+                "edc_amps": 130,
+                "boost_override_mhz": 100,
+                "pl1_watts": null,
+                "pl2_watts": null,
+                "core_voltage_offset_mv": -20,
+                "per_core_offsets": []
+            }),
+        );
+        let resp = dispatch_request(req, &state);
+        assert_eq!(resp.error.unwrap().code, RpcErrorCode::HardwareUnsupported as i32);
     }
 }

@@ -127,7 +127,6 @@ impl HardwareClampValidator {
     }
 
     /// Valida `CpuOcConfig` contra limites rígidos de tensão e potência (`RN-02`).
-    #[allow(dead_code)]
     pub fn validate_cpu_oc(cfg: &CpuOcConfig) -> Result<(), String> {
         if cfg.core_voltage_offset_mv < -150 || cfg.core_voltage_offset_mv > 50 {
             return Err(format!(

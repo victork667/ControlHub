@@ -2,6 +2,7 @@ mod app;
 mod ipc_client;
 mod theme;
 mod views;
+mod watcher;
 mod widgets;
 
 use iced::{Size, Theme};

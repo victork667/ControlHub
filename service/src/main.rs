@@ -12,6 +12,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::db::repository::SqliteRepository;
+use crate::hal::cpu::{detect_primary_cpu, CpuDriver};
 use crate::hal::gpu::{detect_primary_gpu, GpuDriver};
 use crate::ipc::pipe_server::{JsonRpcServer, ServiceState};
 use crate::safety::watchdog::OcBootWatchdog;
@@ -52,7 +53,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let gpu: Option<Arc<dyn GpuDriver>> = detect_primary_gpu().map(Arc::from);
-    let telemetry = Arc::new(TelemetryCollector::new(gpu.clone()));
+    let cpu: Option<Arc<dyn CpuDriver>> = Some(Arc::from(detect_primary_cpu()));
+    let telemetry = Arc::new(TelemetryCollector::new(gpu.clone(), cpu.clone()));
 
     let server = JsonRpcServer::new(ServiceState {
         repo,
@@ -60,6 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         data_dir,
         version: env!("CARGO_PKG_VERSION").to_string(),
         gpu,
+        cpu,
         telemetry,
     });
 

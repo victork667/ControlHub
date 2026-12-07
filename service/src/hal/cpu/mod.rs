@@ -1,0 +1,155 @@
+pub mod amd_smu;
+pub mod intel_msr;
+
+use shared_types::{CpuOcConfig, DeviceInfo, DeviceKind, DriverBackend};
+use windows::core::w;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+
+use crate::hal::cpu::amd_smu::AmdSmuDriver;
+use crate::hal::cpu::intel_msr::IntelMsrDriver;
+
+/// Fabricante detectado via CPUID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuVendor {
+    Amd,
+    Intel,
+    Unknown,
+}
+
+/// Leituras em tempo real de CPU.
+#[derive(Debug, Clone, Default)]
+pub struct CpuTelemetry {
+    pub temp_c: Option<f32>,
+    pub power_w: Option<f32>,
+    pub avg_clock_mhz: Option<u32>,
+}
+
+/// Abstração unificada para drivers de tuning/overclocking de CPU.
+pub trait CpuDriver: Send + Sync {
+    fn info(&self) -> DeviceInfo;
+    #[allow(dead_code)]
+    fn vendor(&self) -> CpuVendor;
+    fn is_pawnio_available(&self) -> bool;
+    fn read_telemetry(&self) -> CpuTelemetry;
+    fn apply_oc(&self, cfg: &CpuOcConfig) -> Result<(), String>;
+    fn reset_to_stock(&self) -> Result<(), String>;
+}
+
+/// Verifica se o driver assinado `\\.\PawnIO` está instalado e acessível.
+pub fn probe_pawnio_driver() -> bool {
+    unsafe {
+        let handle = CreateFileW(
+            w!(r"\\.\PawnIO"),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        );
+        if let Ok(h) = handle {
+            let _ = CloseHandle(h);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Detecta fabricante e modelo da CPU via instrução CPUID x86_64.
+pub fn detect_cpuid_info() -> (CpuVendor, String) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let res0 = std::arch::x86_64::__cpuid(0);
+        let mut vendor_bytes = [0u8; 12];
+        vendor_bytes[0..4].copy_from_slice(&res0.ebx.to_le_bytes());
+        vendor_bytes[4..8].copy_from_slice(&res0.edx.to_le_bytes());
+        vendor_bytes[8..12].copy_from_slice(&res0.ecx.to_le_bytes());
+        let vendor_str = String::from_utf8_lossy(&vendor_bytes);
+
+        let vendor = match vendor_str.as_ref() {
+            "AuthenticAMD" => CpuVendor::Amd,
+            "GenuineIntel" => CpuVendor::Intel,
+            _ => CpuVendor::Unknown,
+        };
+
+        let mut brand = Vec::with_capacity(48);
+        for leaf in 0x8000_0002u32..=0x8000_0004u32 {
+            let r = std::arch::x86_64::__cpuid(leaf);
+            brand.extend_from_slice(&r.eax.to_le_bytes());
+            brand.extend_from_slice(&r.ebx.to_le_bytes());
+            brand.extend_from_slice(&r.ecx.to_le_bytes());
+            brand.extend_from_slice(&r.edx.to_le_bytes());
+        }
+        let brand_str = String::from_utf8_lossy(&brand)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+
+        (
+            vendor,
+            if brand_str.is_empty() {
+                "Processador x86_64".to_string()
+            } else {
+                brand_str
+            },
+        )
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (CpuVendor::Unknown, "Processador".to_string())
+    }
+}
+
+/// Cria o driver de CPU adequado (`AmdSmuDriver` ou `IntelMsrDriver`).
+pub fn detect_primary_cpu() -> Box<dyn CpuDriver> {
+    let (vendor, brand) = detect_cpuid_info();
+    let pawnio_ok = probe_pawnio_driver();
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8);
+
+    let (vid, backend) = match vendor {
+        CpuVendor::Amd => ("1022", DriverBackend::AmdSmu),
+        CpuVendor::Intel => ("8086", DriverBackend::IntelMsr),
+        CpuVendor::Unknown => ("0000", DriverBackend::IntelMsr),
+    };
+
+    let info = DeviceInfo {
+        id: format!("cpu:{vid}:0000:0"),
+        kind: DeviceKind::Cpu,
+        vendor_id: vid.to_string(),
+        product_id: "0000".to_string(),
+        serial_number: None,
+        display_name: brand,
+        driver_backend: backend,
+        connected: true,
+        battery_percent: None,
+        capabilities: serde_json::json!({
+            "vendor": match vendor { CpuVendor::Amd => "amd", CpuVendor::Intel => "intel", CpuVendor::Unknown => "unknown" },
+            "logical_cores": logical_cores,
+            "pawnio_available": pawnio_ok,
+        }),
+    };
+
+    match vendor {
+        CpuVendor::Amd => Box::new(AmdSmuDriver::new(info, pawnio_ok)),
+        _ => Box::new(IntelMsrDriver::new(info, pawnio_ok)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_cpuid_and_builds_cpu_device_info() {
+        let drv = detect_primary_cpu();
+        let info = drv.info();
+        assert_eq!(info.kind, DeviceKind::Cpu);
+        assert!(!info.display_name.is_empty());
+    }
+}

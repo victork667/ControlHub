@@ -3,16 +3,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use shared_types::TelemetrySnapshot;
 
+use crate::hal::cpu::CpuDriver;
 use crate::hal::gpu::GpuDriver;
 
 /// Coletor de métricas em tempo real de GPU e CPU.
 pub struct TelemetryCollector {
     gpu: Option<Arc<dyn GpuDriver>>,
+    cpu: Option<Arc<dyn CpuDriver>>,
 }
 
 impl TelemetryCollector {
-    pub fn new(gpu: Option<Arc<dyn GpuDriver>>) -> Self {
-        Self { gpu }
+    pub fn new(gpu: Option<Arc<dyn GpuDriver>>, cpu: Option<Arc<dyn CpuDriver>>) -> Self {
+        Self { gpu, cpu }
     }
 
     /// Coleta um snapshot instantâneo de sensores sem bloquear operações de escrita.
@@ -23,12 +25,13 @@ impl TelemetryCollector {
             .unwrap_or(0);
 
         let gpu_t = self.gpu.as_ref().map(|g| g.read_telemetry()).unwrap_or_default();
+        let cpu_t = self.cpu.as_ref().map(|c| c.read_telemetry()).unwrap_or_default();
 
         TelemetrySnapshot {
             timestamp_ms,
-            cpu_temp_c: None,
-            cpu_power_w: None,
-            cpu_avg_clock_mhz: None,
+            cpu_temp_c: cpu_t.temp_c,
+            cpu_power_w: cpu_t.power_w,
+            cpu_avg_clock_mhz: cpu_t.avg_clock_mhz,
             gpu_temp_c: gpu_t.temp_c,
             gpu_hotspot_c: gpu_t.hotspot_c,
             gpu_core_clock_mhz: gpu_t.core_clock_mhz,
@@ -87,7 +90,7 @@ mod tests {
 
     #[test]
     fn collects_gpu_telemetry_snapshot() {
-        let collector = TelemetryCollector::new(Some(Arc::new(MockGpu)));
+        let collector = TelemetryCollector::new(Some(Arc::new(MockGpu)), None);
         let snap = collector.collect_snapshot();
         assert!(snap.timestamp_ms > 0);
         assert_eq!(snap.gpu_temp_c, Some(58.0));

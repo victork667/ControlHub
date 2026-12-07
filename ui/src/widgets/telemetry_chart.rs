@@ -6,7 +6,7 @@ use iced::{Element, Length, Point, Rectangle, Renderer, Theme};
 use shared_types::TelemetrySnapshot;
 
 use crate::app::Message;
-use crate::theme::AppThemeMode;
+use crate::theme::{AppThemeMode, FONT_MONO};
 
 pub struct TelemetryChartProgram<'a> {
     pub history: &'a VecDeque<TelemetrySnapshot>,
@@ -26,13 +26,30 @@ impl<'a> canvas::Program<Message> for TelemetryChartProgram<'a> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let t = self.mode.tokens();
+        let pad_left = 38.0_f32;
+        let pad_right = 12.0_f32;
+        let pad_top = 12.0_f32;
+        let pad_bottom = 14.0_f32;
+        let plot_w = (bounds.width - pad_left - pad_right).max(10.0);
+        let plot_h = (bounds.height - pad_top - pad_bottom).max(10.0);
+
         let geom = self.cache.draw(renderer, bounds.size(), |frame: &mut Frame| {
-            for step in 0..=4 {
-                let y = bounds.height * (step as f32 / 4.0);
+            // Grade horizontal e rótulos de temperatura (0°C - 100°C)
+            let marks = [(100, "100°"), (75, "75°"), (50, "50°"), (25, "25°"), (0, "0°")];
+            for (val, label) in marks {
+                let y = pad_top + (1.0 - (val as f32 / 100.0)) * plot_h;
                 frame.stroke(
-                    &Path::line(Point::new(0.0, y), Point::new(bounds.width, y)),
+                    &Path::line(Point::new(pad_left, y), Point::new(pad_left + plot_w, y)),
                     Stroke::default().with_color(t.border).with_width(1.0),
                 );
+                frame.fill_text(canvas::Text {
+                    content: label.to_string(),
+                    position: Point::new(4.0, y - 6.0),
+                    color: t.text_muted,
+                    size: 10.5.into(),
+                    font: FONT_MONO,
+                    ..Default::default()
+                });
             }
 
             let temps: Vec<f32> = self
@@ -43,24 +60,49 @@ impl<'a> canvas::Program<Message> for TelemetryChartProgram<'a> {
 
             if temps.len() >= 2 {
                 let max_pts = (temps.len() - 1) as f32;
-                let path = Path::new(|builder| {
-                    for (i, &temp) in temps.iter().enumerate() {
-                        let x = (i as f32 / max_pts) * bounds.width;
-                        let y = (1.0 - (temp / 100.0).clamp(0.0, 1.0)) * bounds.height;
-                        if i == 0 {
-                            builder.move_to(Point::new(x, y));
-                        } else {
-                            builder.line_to(Point::new(x, y));
-                        }
+                let coords: Vec<Point> = temps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &temp)| {
+                        let x = pad_left + (i as f32 / max_pts) * plot_w;
+                        let y = pad_top + (1.0 - (temp / 100.0).clamp(0.0, 1.0)) * plot_h;
+                        Point::new(x, y)
+                    })
+                    .collect();
+
+                // Área preenchida translúcida sob a curva
+                let base_y = pad_top + plot_h;
+                let area = Path::new(|b| {
+                    b.move_to(Point::new(coords[0].x, base_y));
+                    for p in &coords {
+                        b.line_to(*p);
+                    }
+                    b.line_to(Point::new(coords[coords.len() - 1].x, base_y));
+                    b.close();
+                });
+                frame.fill(&area, t.chart_fill);
+
+                // Linha principal nítida
+                let line = Path::new(|b| {
+                    b.move_to(coords[0]);
+                    for p in &coords[1..] {
+                        b.line_to(*p);
                     }
                 });
-                frame.stroke(&path, Stroke::default().with_color(t.accent_bg).with_width(2.0));
+                frame.stroke(&line, Stroke::default().with_color(t.accent_bg).with_width(2.0));
+
+                // Ponto de destaque na amostra atual
+                if let Some(&last) = coords.last() {
+                    frame.fill(&Path::circle(last, 5.5), t.chart_fill);
+                    frame.fill(&Path::circle(last, 3.0), t.accent_bg);
+                }
             } else {
                 frame.fill_text(canvas::Text {
-                    content: "Aguardando amostras de temperatura da GPU...".to_string(),
-                    position: Point::new(12.0, bounds.height / 2.0 - 8.0),
+                    content: "Aguardando leituras de temperatura...".to_string(),
+                    position: Point::new(pad_left + 12.0, pad_top + plot_h / 2.0 - 8.0),
                     color: t.text_muted,
-                    size: 13.0.into(),
+                    size: 12.0.into(),
+                    font: FONT_MONO,
                     ..Default::default()
                 });
             }
@@ -81,6 +123,6 @@ pub fn view<'a>(
         mode,
     })
     .width(Length::Fill)
-    .height(140)
+    .height(165)
     .into()
 }

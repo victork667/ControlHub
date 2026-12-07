@@ -1,12 +1,13 @@
 use iced::widget::{
-    button, column, container, horizontal_space, row, scrollable, slider, text,
+    button, column, container, horizontal_space, row, rule, scrollable, slider, text,
 };
 use iced::{Alignment, Element, Length};
 use shared_types::{DeviceInfo, DeviceKind};
 
 use crate::app::Message;
 use crate::theme::{
-    card_style, danger_button_style, primary_button_style, slider_style, AppThemeMode,
+    card_style, danger_button_style, pill_badge_style, primary_button_style, rule_style,
+    slider_style, AppThemeMode, FONT_MONO, FONT_MONO_BOLD, FONT_UI_SEMIBOLD,
 };
 
 pub struct OverclockCpuState {
@@ -58,13 +59,23 @@ pub fn view<'a>(
     if !pawnio_ok {
         root = root.push(
             container(
-                column![
-                    text("Driver PawnIO não detectado — Modo Somente Leitura").size(15).color(t.status_warn),
-                    text("Para alterar PBO2/PL1-PL2/tensão com segurança no Windows 11 (compatível com HVCI), instale o driver assinado PawnIO.")
-                        .size(13)
-                        .color(t.text_muted),
+                row![
+                    column![
+                        text("PAWNIO DRIVER NÃO DETECTADO — MODO SOMENTE LEITURA")
+                            .size(12)
+                            .font(FONT_MONO_BOLD)
+                            .color(t.status_warn),
+                        text("Para liberar ajustes de PBO2 / PL1-PL2 / Tensão com segurança no Windows 11 (HVCI ativo), instale o driver assinado PawnIO.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(4),
+                    horizontal_space(),
+                    container(text("PROTEGIDO").size(11).font(FONT_MONO))
+                        .padding([4, 10])
+                        .style(pill_badge_style(mode)),
                 ]
-                .spacing(4),
+                .align_y(Alignment::Center),
             )
             .padding(16)
             .width(Length::Fill)
@@ -72,114 +83,137 @@ pub fn view<'a>(
         );
     }
 
-    let mut controls = column![text(format!("Processador: {cpu_name}")).size(15)].spacing(14);
+    let mut controls = column![
+        row![
+            text("PROCESSADOR").size(11).font(FONT_MONO).color(t.text_muted),
+            horizontal_space(),
+            container(text(cpu_name).size(12).font(FONT_MONO_BOLD))
+                .padding([4, 10])
+                .style(pill_badge_style(mode)),
+        ]
+        .align_y(Alignment::Center),
+        rule::Rule::horizontal(1).style(rule_style(mode)),
+    ]
+    .spacing(14);
 
     if vendor == "amd" {
         controls = controls
-            .push(
-                row![
-                    text(format!("PPT Limit: {} W", state.ppt_watts)).size(14).width(220),
-                    slider(35..=300, state.ppt_watts, Message::SetCpuPpt)
-                        .step(5u16)
-                        .style(slider_style(mode)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .push(
-                row![
-                    text(format!("TDC Limit: {} A", state.tdc_amps)).size(14).width(220),
-                    slider(30..=250, state.tdc_amps, Message::SetCpuTdc)
-                        .step(5u16)
-                        .style(slider_style(mode)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .push(
-                row![
-                    text(format!("EDC Limit: {} A", state.edc_amps)).size(14).width(220),
-                    slider(40..=300, state.edc_amps, Message::SetCpuEdc)
-                        .step(5u16)
-                        .style(slider_style(mode)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .push(
-                row![
-                    text(format!("Boost Override: {:+} MHz", state.boost_override_mhz)).size(14).width(220),
-                    slider(-200..=200, state.boost_override_mhz, Message::SetCpuBoost)
-                        .step(25i16)
-                        .style(slider_style(mode)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            );
+            .push(cpu_slider_row(
+                "PPT Limit (Package Power)",
+                format!("{} W", state.ppt_watts),
+                slider(35..=300, state.ppt_watts, Message::SetCpuPpt)
+                    .step(5u16)
+                    .style(slider_style(mode)),
+                mode,
+            ))
+            .push(cpu_slider_row(
+                "TDC Limit (Thermal Current)",
+                format!("{} A", state.tdc_amps),
+                slider(30..=250, state.tdc_amps, Message::SetCpuTdc)
+                    .step(5u16)
+                    .style(slider_style(mode)),
+                mode,
+            ))
+            .push(cpu_slider_row(
+                "EDC Limit (Electrical Peak)",
+                format!("{} A", state.edc_amps),
+                slider(40..=300, state.edc_amps, Message::SetCpuEdc)
+                    .step(5u16)
+                    .style(slider_style(mode)),
+                mode,
+            ))
+            .push(cpu_slider_row(
+                "PBO2 Boost Override",
+                format!("{:+} MHz", state.boost_override_mhz),
+                slider(-200..=200, state.boost_override_mhz, Message::SetCpuBoost)
+                    .step(25i16)
+                    .style(slider_style(mode)),
+                mode,
+            ));
     } else {
         controls = controls
-            .push(
-                row![
-                    text(format!("PL1 (Sustained): {} W", state.pl1_watts)).size(14).width(220),
-                    slider(35..=350, state.pl1_watts, Message::SetCpuPl1)
-                        .step(5u16)
-                        .style(slider_style(mode)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            )
-            .push(
-                row![
-                    text(format!("PL2 (Turbo): {} W", state.pl2_watts)).size(14).width(220),
-                    slider(35..=400, state.pl2_watts, Message::SetCpuPl2)
-                        .step(5u16)
-                        .style(slider_style(mode)),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            );
+            .push(cpu_slider_row(
+                "PL1 (Long Duration Power Limit)",
+                format!("{} W", state.pl1_watts),
+                slider(35..=350, state.pl1_watts, Message::SetCpuPl1)
+                    .step(5u16)
+                    .style(slider_style(mode)),
+                mode,
+            ))
+            .push(cpu_slider_row(
+                "PL2 (Short Turbo Power Limit)",
+                format!("{} W", state.pl2_watts),
+                slider(35..=400, state.pl2_watts, Message::SetCpuPl2)
+                    .step(5u16)
+                    .style(slider_style(mode)),
+                mode,
+            ));
     }
 
-    controls = controls.push(
-        row![
-            text(format!("Core Voltage Offset: {:+} mV", state.core_voltage_offset_mv)).size(14).width(220),
-            slider(-150..=50, state.core_voltage_offset_mv, Message::SetCpuVcoreOffset)
-                .step(5i16)
-                .style(slider_style(mode)),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    );
+    controls = controls.push(cpu_slider_row(
+        "Core Voltage Offset (Undervolt / Overvolt)",
+        format!("{:+} mV", state.core_voltage_offset_mv),
+        slider(-150..=50, state.core_voltage_offset_mv, Message::SetCpuVcoreOffset)
+            .step(5i16)
+            .style(slider_style(mode)),
+        mode,
+    ));
 
-    let mut apply_btn = button(text("Aplicar Overclock CPU").size(13))
-        .padding([9, 18])
+    let mut apply_btn = button(text("Aplicar Overclock CPU").size(13).font(FONT_UI_SEMIBOLD))
+        .padding([10, 18])
         .style(primary_button_style(mode));
     if !watchdog_pending && pawnio_ok {
         apply_btn = apply_btn.on_press(Message::ApplyCpuOc);
     }
 
-    controls = controls.push(
-        row![
-            button(text("Reset Stock").size(13))
-                .padding([9, 16])
-                .style(danger_button_style(mode))
-                .on_press(Message::PanicResetAll),
-            horizontal_space(),
-            apply_btn,
-        ]
-        .align_y(Alignment::Center),
-    );
+    let footer = row![
+        button(text("Reset Stock").size(13).font(FONT_UI_SEMIBOLD))
+            .padding([10, 16])
+            .style(danger_button_style(mode))
+            .on_press(Message::PanicResetAll),
+        horizontal_space(),
+        apply_btn,
+    ]
+    .align_y(Alignment::Center);
 
-    root = root.push(
-        container(controls)
-            .padding(20)
-            .width(Length::Fill)
-            .style(card_style(mode)),
-    );
+    root = root
+        .push(
+            container(controls)
+                .padding(20)
+                .width(Length::Fill)
+                .style(card_style(mode)),
+        )
+        .push(footer);
 
     if let Some(msg) = &state.feedback {
-        root = root.push(text(msg).size(13).color(t.status_ok));
+        root = root.push(
+            container(text(msg).size(13).font(FONT_MONO).color(t.status_ok))
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(card_style(mode)),
+        );
     }
 
     scrollable(root).height(Length::Fill).into()
+}
+
+fn cpu_slider_row<'a>(
+    label: &'a str,
+    value_str: String,
+    widget: impl Into<Element<'a, Message>>,
+    mode: AppThemeMode,
+) -> Element<'a, Message> {
+    column![
+        row![
+            text(label).size(13).font(FONT_UI_SEMIBOLD),
+            horizontal_space(),
+            container(text(value_str).size(12).font(FONT_MONO_BOLD))
+                .padding([3, 8])
+                .style(pill_badge_style(mode)),
+        ]
+        .align_y(Alignment::Center),
+        widget.into(),
+    ]
+    .spacing(6)
+    .into()
 }

@@ -16,6 +16,7 @@ pub fn main() -> iced::Result {
         .window(iced::window::Settings {
             size: Size::new(1280.0, 800.0),
             min_size: Some(Size::new(1024.0, 680.0)),
+            decorations: false,
             ..Default::default()
         })
         .run_with(ControlHubApp::new)

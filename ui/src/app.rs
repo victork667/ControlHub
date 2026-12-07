@@ -2,19 +2,21 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use iced::widget::{
-    button, canvas, column, container, horizontal_space, row, scrollable, text, vertical_space,
+    button, canvas, column, container, horizontal_space, mouse_area, progress_bar, row, rule,
+    scrollable, text, vertical_space,
 };
-use iced::{Alignment, Element, Length, Subscription, Task, Theme};
+use iced::{window, Alignment, Element, Length, Subscription, Task, Theme};
 use shared_types::{
     AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, DeviceInfo,
-    DeviceKind, FanCurve, GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig, ProfileSummary,
-    TelemetrySnapshot,
+    DeviceKind, FanCurve, FanCurvePoint, GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig,
+    ProfileSummary, TelemetrySnapshot,
 };
 
 use crate::ipc_client::{IpcClientError, ServicePipeClient};
 use crate::theme::{
-    app_root_style, card_style, nav_button_style, secondary_button_style, sidebar_style,
-    tile_style, AppThemeMode,
+    app_root_style, card_style, headerbar_style, nav_button_style, pill_badge_style,
+    progress_bar_style, rule_style, secondary_button_style, sidebar_style, window_control_style,
+    AppThemeMode, FONT_MONO, FONT_MONO_BOLD, FONT_UI_BOLD, FONT_UI_SEMIBOLD,
 };
 use crate::views::overclock_cpu::{self, OverclockCpuState};
 use crate::views::overclock_gpu::{self, OverclockGpuState};
@@ -34,6 +36,11 @@ pub enum Route {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    WindowIdReady(Option<window::Id>),
+    DragWindow,
+    MinimizeWindow,
+    MaximizeWindow,
+    CloseWindow,
     Navigate(Route),
     ToggleTheme,
     RefreshServiceStatus,
@@ -56,6 +63,7 @@ pub enum Message {
     MouseApplied(Result<bool, IpcClientError>),
     SetKeyboardPolling(u16),
     SetKeyboardRgbMode(String),
+    SetKeyboardRgbHex(String),
     SetKeyboardBrightness(u8),
     ApplyKeyboardConfig,
     KeyboardApplied(Result<bool, IpcClientError>),
@@ -64,6 +72,7 @@ pub enum Message {
     SetMicVolume(u8),
     ToggleMicMute(bool),
     SetEqBand(usize, f32),
+    ApplyEqPreset([f32; 10]),
     ApplyAudioConfig,
     AudioApplied(Result<AudioDeviceState, IpcClientError>),
     SetGpuCoreOffset(i16),
@@ -72,6 +81,7 @@ pub enum Message {
     SetGpuTempLimit(u8),
     ToggleGpuZeroRpm(bool),
     UpdateFanCurvePoint(usize, u8, u8),
+    ApplyFanCurvePreset(Vec<FanCurvePoint>),
     ApplyGpuOc,
     GpuOcApplied(Result<String, IpcClientError>),
     SetCpuPpt(u16),
@@ -101,6 +111,7 @@ pub enum Message {
 }
 
 pub struct ControlHubApp {
+    window_id: Option<window::Id>,
     route: Route,
     theme_mode: AppThemeMode,
     client: ServicePipeClient,
@@ -126,6 +137,7 @@ impl ControlHubApp {
     pub fn new() -> (Self, Task<Message>) {
         let client = ServicePipeClient::default();
         let app = Self {
+            window_id: None,
             route: Route::Dashboard,
             theme_mode: AppThemeMode::Dark,
             client: client.clone(),
@@ -146,7 +158,10 @@ impl ControlHubApp {
             last_error: None,
             loading: true,
         };
-        let task = Self::refresh_task(client);
+        let task = Task::batch([
+            window::get_latest().map(Message::WindowIdReady),
+            Self::refresh_task(client),
+        ]);
         (app, task)
     }
 
@@ -195,8 +210,48 @@ impl ControlHubApp {
             .unwrap_or_else(|| "00000000-0000-4000-8000-000000000001".to_string())
     }
 
+    fn active_profile_name(&self) -> &str {
+        self.profiles
+            .iter()
+            .find(|p| p.is_active)
+            .map(|p| p.name.as_str())
+            .unwrap_or("Stock")
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::WindowIdReady(id) => {
+                self.window_id = id;
+                Task::none()
+            }
+            Message::DragWindow => {
+                if let Some(id) = self.window_id {
+                    window::drag(id)
+                } else {
+                    window::get_latest().and_then(window::drag)
+                }
+            }
+            Message::MinimizeWindow => {
+                if let Some(id) = self.window_id {
+                    window::minimize(id, true)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::MaximizeWindow => {
+                if let Some(id) = self.window_id {
+                    window::toggle_maximize(id)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CloseWindow => {
+                if let Some(id) = self.window_id {
+                    window::close(id)
+                } else {
+                    iced::exit()
+                }
+            }
             Message::Navigate(route) => {
                 self.route = route;
                 Task::none()
@@ -386,6 +441,10 @@ impl ControlHubApp {
                 self.peripherals_state.kb_rgb_mode = mode;
                 Task::none()
             }
+            Message::SetKeyboardRgbHex(hex) => {
+                self.peripherals_state.kb_rgb_hex = hex;
+                Task::none()
+            }
             Message::SetKeyboardBrightness(b) => {
                 self.peripherals_state.kb_brightness_pct = b;
                 Task::none()
@@ -438,6 +497,10 @@ impl ControlHubApp {
                 if idx < 10 {
                     self.peripherals_state.eq_bands_db[idx] = val;
                 }
+                Task::none()
+            }
+            Message::ApplyEqPreset(bands) => {
+                self.peripherals_state.eq_bands_db = bands;
                 Task::none()
             }
             Message::ApplyAudioConfig => {
@@ -500,6 +563,11 @@ impl ControlHubApp {
                     self.gpu_state.fan_points[idx].duty_percent = duty;
                     self.gpu_state.fan_cache.clear();
                 }
+                Task::none()
+            }
+            Message::ApplyFanCurvePreset(pts) => {
+                self.gpu_state.fan_points = pts;
+                self.gpu_state.fan_cache.clear();
                 Task::none()
             }
             Message::ApplyGpuOc => {
@@ -707,31 +775,92 @@ impl ControlHubApp {
         let mode = self.theme_mode;
         let t = mode.tokens();
 
-        let sidebar = container(
-            column![
-                column![
-                    text("CONTROLHUB").size(18),
-                    text("linux monochrome • v0.1").size(11).color(t.text_muted),
-                ]
-                .spacing(2)
-                .padding([4, 6]),
-                nav_button("Dashboard", Route::Dashboard, self.route, mode),
-                nav_button("Periféricos", Route::Peripherals, self.route, mode),
-                nav_button("Overclock GPU", Route::OverclockGpu, self.route, mode),
-                nav_button("Overclock CPU", Route::OverclockCpu, self.route, mode),
-                nav_button("Perfis & Apps", Route::Profiles, self.route, mode),
-                vertical_space(),
-                text("Pânico: Ctrl+Shift+Alt+R").size(11).color(t.text_muted),
-                button(text(mode.label()).size(12))
-                    .width(Length::Fill)
-                    .padding([8, 12])
+        // Barra superior CSD estilo Linux (arrastável)
+        let status_dot = if self.health.is_some() {
+            text("● ONLINE").size(11).font(FONT_MONO_BOLD).color(t.status_ok)
+        } else {
+            text("● OFFLINE").size(11).font(FONT_MONO_BOLD).color(t.status_err)
+        };
+
+        let drag_region = mouse_area(
+            row![
+                text("controlhub").size(13).font(FONT_MONO_BOLD),
+                text(format!("// {}", route_slug(self.route)))
+                    .size(12)
+                    .font(FONT_MONO)
+                    .color(t.text_muted),
+                horizontal_space(),
+                container(status_dot)
+                    .padding([3, 9])
+                    .style(pill_badge_style(mode)),
+                container(
+                    text(format!("PERFIL: {}", self.active_profile_name()))
+                        .size(11)
+                        .font(FONT_MONO)
+                )
+                .padding([3, 9])
+                .style(pill_badge_style(mode)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        )
+        .on_press(Message::DragWindow);
+
+        let headerbar = container(
+            row![
+                drag_region,
+                button(text(mode.label()).size(11).font(FONT_MONO_BOLD))
+                    .padding([4, 10])
                     .style(secondary_button_style(mode))
                     .on_press(Message::ToggleTheme),
+                button(text("—").size(12).font(FONT_MONO))
+                    .padding([4, 10])
+                    .style(window_control_style(mode, false))
+                    .on_press(Message::MinimizeWindow),
+                button(text("□").size(12).font(FONT_MONO))
+                    .padding([4, 10])
+                    .style(window_control_style(mode, false))
+                    .on_press(Message::MaximizeWindow),
+                button(text("×").size(14).font(FONT_MONO_BOLD))
+                    .padding([3, 10])
+                    .style(window_control_style(mode, true))
+                    .on_press(Message::CloseWindow),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([8, 14])
+        .width(Length::Fill)
+        .style(headerbar_style(mode));
+
+        let sidebar = container(
+            column![
+                text("MONITORAMENTO").size(10).font(FONT_MONO).color(t.text_muted),
+                nav_button("▸ Dashboard", Route::Dashboard, self.route, mode),
+                rule::Rule::horizontal(1).style(rule_style(mode)),
+                text("HARDWARE").size(10).font(FONT_MONO).color(t.text_muted),
+                nav_button("▸ Periféricos", Route::Peripherals, self.route, mode),
+                nav_button("▸ Overclock GPU", Route::OverclockGpu, self.route, mode),
+                nav_button("▸ Overclock CPU", Route::OverclockCpu, self.route, mode),
+                rule::Rule::horizontal(1).style(rule_style(mode)),
+                text("AUTOMAÇÃO").size(10).font(FONT_MONO).color(t.text_muted),
+                nav_button("▸ Perfis & Apps", Route::Profiles, self.route, mode),
+                vertical_space(),
+                rule::Rule::horizontal(1).style(rule_style(mode)),
+                container(
+                    column![
+                        text("HOTKEY DE PÂNICO").size(10).font(FONT_MONO).color(t.text_muted),
+                        text("Ctrl + Shift + Alt + R").size(11).font(FONT_MONO_BOLD),
+                    ]
+                    .spacing(2),
+                )
+                .padding([8, 4]),
             ]
             .spacing(8)
             .padding(16),
         )
-        .width(230)
+        .width(220)
         .height(Length::Fill)
         .style(sidebar_style(mode));
 
@@ -740,7 +869,7 @@ impl ControlHubApp {
             .height(Length::Fill)
             .padding(24);
 
-        container(row![sidebar, content])
+        container(column![headerbar, row![sidebar, content]])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(app_root_style(mode))
@@ -749,16 +878,22 @@ impl ControlHubApp {
 
     fn view_route(&self) -> Element<'_, Message> {
         let mode = self.theme_mode;
+        let t = mode.tokens();
         let header = row![
-            text(route_title(self.route)).size(22),
+            column![
+                text(route_title(self.route)).size(24).font(FONT_UI_BOLD),
+                text(route_subtitle(self.route)).size(12).color(t.text_muted),
+            ]
+            .spacing(2),
             horizontal_space(),
             button(
                 text(if self.loading {
                     "Sincronizando..."
                 } else {
-                    "Atualizar Hardware"
+                    "↻ Atualizar Hardware"
                 })
-                .size(12),
+                .size(12)
+                .font(FONT_UI_SEMIBOLD),
             )
             .padding([8, 14])
             .style(secondary_button_style(mode))
@@ -806,137 +941,195 @@ impl ControlHubApp {
         let t = mode.tokens();
         let latest = self.telemetry_history.back();
 
-        let cpu_clock = latest
-            .and_then(|s| s.cpu_avg_clock_mhz)
-            .map(|c| format!("{c} MHz"))
-            .unwrap_or_else(|| "N/D".to_string());
-        let gpu_temp = latest
-            .and_then(|s| s.gpu_temp_c)
-            .map(|v| format!("{v:.1} °C"))
-            .unwrap_or_else(|| "N/D".to_string());
-        let gpu_clock = latest
-            .and_then(|s| s.gpu_core_clock_mhz)
-            .map(|c| format!("{c} MHz"))
-            .unwrap_or_else(|| "N/D".to_string());
-        let gpu_util = latest
-            .and_then(|s| s.gpu_utilization_pct)
-            .map(|u| format!("{u}%"))
-            .unwrap_or_else(|| "N/D".to_string());
+        let cpu_mhz = latest.and_then(|s| s.cpu_avg_clock_mhz).unwrap_or(0);
+        let gpu_temp = latest.and_then(|s| s.gpu_temp_c).unwrap_or(0.0);
+        let gpu_clock = latest.and_then(|s| s.gpu_core_clock_mhz).unwrap_or(0);
+        let gpu_mem = latest.and_then(|s| s.gpu_mem_clock_mhz).unwrap_or(0);
+        let gpu_util = latest.and_then(|s| s.gpu_utilization_pct).unwrap_or(0);
 
         let metrics_row = row![
-            metric_tile("CPU CLOCK", cpu_clock, mode),
-            metric_tile("GPU TEMP", gpu_temp, mode),
-            metric_tile("GPU CLOCK", gpu_clock, mode),
-            metric_tile("GPU USO", gpu_util, mode),
+            metric_tile(
+                "CPU CLOCK",
+                if cpu_mhz > 0 { format!("{cpu_mhz} MHz") } else { "N/D".to_string() },
+                (cpu_mhz as f32 / 5500.0 * 100.0).clamp(0.0, 100.0),
+                "Frequência média",
+                mode,
+            ),
+            metric_tile(
+                "GPU TEMP",
+                if gpu_temp > 0.0 { format!("{gpu_temp:.1} °C") } else { "N/D".to_string() },
+                gpu_temp.clamp(0.0, 100.0),
+                "Sensor térmico NVAPI",
+                mode,
+            ),
+            metric_tile(
+                "GPU CLOCK",
+                if gpu_clock > 0 { format!("{gpu_clock} MHz") } else { "N/D".to_string() },
+                (gpu_clock as f32 / 2800.0 * 100.0).clamp(0.0, 100.0),
+                &format!("VRAM: {gpu_mem} MHz"),
+                mode,
+            ),
+            metric_tile(
+                "CARGA GPU",
+                format!("{gpu_util}%"),
+                gpu_util as f32,
+                &format!("{} dispositivos", self.devices.len()),
+                mode,
+            ),
         ]
         .spacing(12);
 
-        let status_card = if let Some(health) = &self.health {
-            container(
-                row![
-                    column![
-                        text("● ControlHubService Online").size(14).color(t.status_ok),
-                        text(format!(
-                            "Versão {} • Dispositivos: {} • Watchdog: {:?}",
-                            health.service_version,
-                            self.devices.len(),
-                            health.watchdog_status
-                        ))
-                        .size(12)
-                        .color(t.text_muted),
-                    ]
-                    .spacing(4),
-                    horizontal_space(),
-                    text(if health.sqlite_ok { "DB WAL OK" } else { "DB ERR" })
-                        .size(12)
-                        .color(t.text_muted),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding(14)
-            .width(Length::Fill)
-            .style(card_style(mode))
+        let live_temp_badge = if gpu_temp > 0.0 {
+            format!("{gpu_temp:.1} °C")
         } else {
-            let msg = self
-                .last_error
-                .as_deref()
-                .unwrap_or("Aguardando resposta do ControlHubService...");
-            container(
-                column![
-                    text("● Serviço Offline").size(14).color(t.status_err),
-                    text(msg).size(12).color(t.text_muted),
-                ]
-                .spacing(4),
-            )
-            .padding(14)
-            .width(Length::Fill)
-            .style(card_style(mode))
+            "-- °C".to_string()
         };
 
         let chart_card = container(
             column![
-                text("Telemetria Térmica GPU (500ms)").size(14),
+                row![
+                    text("CURVA TÉRMICA GPU (500ms)").size(12).font(FONT_MONO).color(t.text_muted),
+                    horizontal_space(),
+                    container(text(live_temp_badge).size(12).font(FONT_MONO_BOLD))
+                        .padding([3, 10])
+                        .style(pill_badge_style(mode)),
+                ]
+                .align_y(Alignment::Center),
                 telemetry_chart::view(&self.telemetry_history, &self.telemetry_cache, mode),
             ]
             .spacing(10),
         )
-        .padding(16)
+        .padding(18)
         .width(Length::Fill)
         .style(card_style(mode));
 
-        let mut dev_list = column![text("Hardware & Periféricos Detectados").size(15)].spacing(8);
-        for d in &self.devices {
-            dev_list = dev_list.push(
+        // Coluna Esquerda: Inventário de Hardware
+        let mut dev_col = column![text("HARDWARE & PERIFÉRICOS").size(11).font(FONT_MONO).color(t.text_muted)]
+            .spacing(8)
+            .width(Length::FillPortion(3));
+        if self.devices.is_empty() {
+            dev_col = dev_col.push(
                 container(
-                    row![
-                        text(&d.display_name).size(14),
-                        horizontal_space(),
-                        text(format!("{:?} • {}:{}", d.kind, d.vendor_id, d.product_id))
-                            .size(12)
-                            .color(t.text_muted),
-                    ]
-                    .align_y(Alignment::Center),
+                    text(self.last_error.as_deref().unwrap_or("Nenhum dispositivo listado."))
+                        .size(13)
+                        .color(t.text_muted),
                 )
-                .padding(12)
+                .padding(14)
                 .width(Length::Fill)
                 .style(card_style(mode)),
             );
-        }
-
-        let mut audit_list = column![text("Auditoria Recente").size(15)].spacing(6);
-        if self.audit_logs.is_empty() {
-            audit_list = audit_list.push(text("Nenhum evento registrado ainda.").size(12).color(t.text_muted));
         } else {
-            for log in self.audit_logs.iter().take(5) {
-                audit_list = audit_list.push(
-                    text(format!(
-                        "[{}] {} -> {} ({})",
-                        log.timestamp, log.actor, log.action, log.outcome
-                    ))
-                    .size(12)
-                    .color(t.text_muted),
+            for d in &self.devices {
+                let tag = match d.kind {
+                    DeviceKind::Keyboard => "TECLADO",
+                    DeviceKind::Mouse => "MOUSE",
+                    DeviceKind::Headset => "ÁUDIO",
+                    DeviceKind::Gpu => "GPU",
+                    DeviceKind::Cpu => "CPU",
+                };
+                dev_col = dev_col.push(
+                    container(
+                        row![
+                            container(text(tag).size(10).font(FONT_MONO_BOLD))
+                                .padding([3, 8])
+                                .style(pill_badge_style(mode)),
+                            text(&d.display_name).size(13).font(FONT_UI_SEMIBOLD),
+                            horizontal_space(),
+                            text(format!("{}:{}", d.vendor_id, d.product_id))
+                                .size(11)
+                                .font(FONT_MONO)
+                                .color(t.text_muted),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(card_style(mode)),
                 );
             }
         }
 
-        scrollable(column![status_card, metrics_row, chart_card, dev_list, audit_list].spacing(16))
-            .height(Length::Fill)
-            .into()
+        // Coluna Direita: Saúde & Auditoria
+        let health_info = if let Some(h) = &self.health {
+            format!(
+                "v{} • WAL {} • Watchdog {:?}",
+                h.service_version,
+                if h.sqlite_ok { "OK" } else { "ERR" },
+                h.watchdog_status
+            )
+        } else {
+            "ControlHubService offline".to_string()
+        };
+
+        let mut audit_col = column![
+            text("SISTEMA & AUDITORIA").size(11).font(FONT_MONO).color(t.text_muted),
+            container(
+                column![
+                    text(health_info).size(12).font(FONT_MONO),
+                    rule::Rule::horizontal(1).style(rule_style(mode)),
+                ]
+                .spacing(8),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(card_style(mode)),
+        ]
+        .spacing(8)
+        .width(Length::FillPortion(2));
+
+        let mut logs_box = column![].spacing(6);
+        if self.audit_logs.is_empty() {
+            logs_box = logs_box.push(
+                text("Nenhum evento registrado ainda.").size(12).font(FONT_MONO).color(t.text_muted),
+            );
+        } else {
+            for log in self.audit_logs.iter().take(6) {
+                logs_box = logs_box.push(
+                    text(format!("{} • {}", log.action, log.outcome))
+                        .size(11)
+                        .font(FONT_MONO)
+                        .color(t.text_muted),
+                );
+            }
+        }
+        audit_col = audit_col.push(
+            container(logs_box)
+                .padding(14)
+                .width(Length::Fill)
+                .style(card_style(mode)),
+        );
+
+        scrollable(
+            column![metrics_row, chart_card, row![dev_col, audit_col].spacing(14)].spacing(16),
+        )
+        .height(Length::Fill)
+        .into()
     }
 }
 
-fn metric_tile<'a>(label: &'a str, value: String, mode: AppThemeMode) -> Element<'a, Message> {
+fn metric_tile<'a>(
+    label: &'a str,
+    value: String,
+    progress_pct: f32,
+    subtitle: &str,
+    mode: AppThemeMode,
+) -> Element<'a, Message> {
     let t = mode.tokens();
     container(
         column![
-            text(label).size(11).color(t.text_muted),
-            text(value).size(20),
+            text(label).size(10).font(FONT_MONO).color(t.text_muted),
+            text(value).size(24).font(FONT_MONO_BOLD),
+            progress_bar(0.0..=100.0, progress_pct)
+                .height(4)
+                .style(progress_bar_style(mode)),
+            text(subtitle.to_string()).size(11).color(t.text_muted),
         ]
-        .spacing(4),
+        .spacing(8),
     )
-    .padding(14)
+    .padding(16)
     .width(Length::FillPortion(1))
-    .style(tile_style(mode))
+    .style(card_style(mode))
     .into()
 }
 
@@ -946,7 +1139,7 @@ fn nav_button(
     active: Route,
     mode: AppThemeMode,
 ) -> Element<'_, Message> {
-    button(text(label).size(13))
+    button(text(label).size(13).font(FONT_UI_SEMIBOLD))
         .width(Length::Fill)
         .padding([9, 12])
         .style(nav_button_style(mode, target == active))
@@ -954,12 +1147,32 @@ fn nav_button(
         .into()
 }
 
+fn route_slug(route: Route) -> &'static str {
+    match route {
+        Route::Dashboard => "dashboard",
+        Route::Peripherals => "peripherals",
+        Route::OverclockGpu => "gpu-tuning",
+        Route::OverclockCpu => "cpu-tuning",
+        Route::Profiles => "profiles",
+    }
+}
+
 fn route_title(route: Route) -> &'static str {
     match route {
-        Route::Dashboard => "Dashboard",
+        Route::Dashboard => "Monitoramento & Sistema",
         Route::Peripherals => "Hub de Periféricos & Áudio",
-        Route::OverclockGpu => "Overclocking GPU",
-        Route::OverclockCpu => "Overclocking CPU",
-        Route::Profiles => "Perfis & Aplicativos",
+        Route::OverclockGpu => "Overclocking & Curva GPU",
+        Route::OverclockCpu => "Tuning & Energia CPU",
+        Route::Profiles => "Perfis & Automação",
+    }
+}
+
+fn route_subtitle(route: Route) -> &'static str {
+    match route {
+        Route::Dashboard => "Telemetria em tempo real via Named Pipe e inventário USB/PCI",
+        Route::Peripherals => "Mouse HID, teclado QMK/VIA e mixer paramétrico de 10 bandas",
+        Route::OverclockGpu => "Ajuste de clocks, limite de energia e curva térmica com Watchdog 30s",
+        Route::OverclockCpu => "Limites PBO2 / PL1-PL2 e tensão via driver assinado PawnIO",
+        Route::Profiles => "Perfis unificados e troca automática por aplicativo em foco",
     }
 }

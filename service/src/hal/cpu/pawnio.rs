@@ -18,6 +18,7 @@ type PawnIoExecuteFn = unsafe extern "system" fn(
 type PawnIoCloseFn = unsafe extern "system" fn(handle: HANDLE) -> i32;
 
 const MSR_IA32_THERM_STATUS: u64 = 0x19C;
+const MSR_IA32_PACKAGE_THERM_STATUS: u64 = 0x1B1;
 const MSR_TEMPERATURE_TARGET: u64 = 0x1A2;
 const MSR_RAPL_POWER_UNIT: u64 = 0x606;
 const MSR_PKG_POWER_LIMIT: u64 = 0x610;
@@ -128,7 +129,13 @@ impl PawnIoSession {
             let mut handle = HANDLE::default();
             let hr = open_fn(&mut handle);
             if hr != 0 || handle.is_invalid() {
-                return Err(format!("pawnio_open falhou (HRESULT 0x{hr:08X}) — verifique permissão de Administrador"));
+                if hr == 0x80070005u32 as i32 {
+                    return Err(
+                        "Permissão de Administrador necessária para acessar \\\\.\\PawnIO (eleve o serviço via UAC)"
+                            .to_string(),
+                    );
+                }
+                return Err(format!("pawnio_open falhou (HRESULT 0x{hr:08X})"));
             }
 
             let load_hr = load_fn(handle, blob.as_ptr(), blob.len());
@@ -148,12 +155,17 @@ impl PawnIoSession {
 
     pub fn execute(&self, fn_name: &str, input: &[u64], out_len: usize) -> Result<Vec<u64>, String> {
         let cname = CString::new(fn_name).map_err(|e| e.to_string())?;
-        let mut output = vec![0u64; out_len.max(1)];
+        let mut output = vec![0u64; out_len];
         let mut returned = 0usize;
         let in_ptr = if input.is_empty() {
             std::ptr::null::<c_void>().cast::<u64>()
         } else {
             input.as_ptr()
+        };
+        let out_ptr = if out_len == 0 {
+            std::ptr::null_mut::<u64>()
+        } else {
+            output.as_mut_ptr()
         };
 
         let hr = unsafe {
@@ -162,8 +174,8 @@ impl PawnIoSession {
                 cname.as_ptr(),
                 in_ptr,
                 input.len(),
-                output.as_mut_ptr(),
-                output.len(),
+                out_ptr,
+                out_len,
                 &mut returned,
             )
         };
@@ -182,7 +194,7 @@ impl PawnIoSession {
     }
 
     pub fn write_msr(&self, msr: u64, value: u64) -> Result<(), String> {
-        let _ = self.execute("ioctl_write_msr", &[msr, value], 1)?;
+        let _ = self.execute("ioctl_write_msr", &[msr, value], 0)?;
         Ok(())
     }
 
@@ -192,7 +204,9 @@ impl PawnIoSession {
         let tjmax = ((target >> 16) & 0xFF) as f32;
         let tjmax = if tjmax > 50.0 { tjmax } else { 100.0 };
 
-        let therm = self.read_msr(MSR_IA32_THERM_STATUS)?;
+        let therm = self
+            .read_msr(MSR_IA32_PACKAGE_THERM_STATUS)
+            .or_else(|_| self.read_msr(MSR_IA32_THERM_STATUS))?;
         if (therm & (1 << 31)) == 0 {
             return Err("leitura térmica digital IA32_THERM_STATUS inválida".to_string());
         }

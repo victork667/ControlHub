@@ -281,7 +281,14 @@ fn handle_list_devices(id: &str, state: &ServiceState) -> RpcResponse {
         devices.push(gpu.info());
     }
     if let Some(cpu) = &state.cpu {
-        devices.push(cpu.info());
+        let mut cpu_info = cpu.info();
+        if let Some(obj) = cpu_info.capabilities.as_object_mut() {
+            obj.insert(
+                "pawnio_available".to_string(),
+                serde_json::Value::Bool(cpu.is_pawnio_available()),
+            );
+        }
+        devices.push(cpu_info);
     }
     if let Err(err) = state.repo.upsert_devices(&devices) {
         warn!(error = %err, "Falha ao persistir dispositivos enumerados");

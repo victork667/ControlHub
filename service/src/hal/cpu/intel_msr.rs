@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use shared_types::{CpuOcConfig, DeviceInfo};
@@ -12,25 +13,30 @@ const MSR_PKG_POWER_LIMIT: u64 = 0x610;
 pub struct IntelMsrDriver {
     info: DeviceInfo,
     pawnio_ok: bool,
+    probe_live: bool,
     session: Mutex<Option<PawnIoSession>>,
+    open_blocked: AtomicBool,
     baseline_pkg_limit: Mutex<Option<u64>>,
     applied: Mutex<Option<CpuOcConfig>>,
 }
 
 impl IntelMsrDriver {
     pub fn new(info: DeviceInfo, pawnio_ok: bool) -> Self {
-        let session = if pawnio_ok {
-            PawnIoSession::open_with_module("IntelMSR.bin").ok()
-        } else {
-            None
-        };
         Self {
             info,
             pawnio_ok,
-            session: Mutex::new(session),
+            probe_live: false,
+            session: Mutex::new(None),
+            open_blocked: AtomicBool::new(false),
             baseline_pkg_limit: Mutex::new(None),
             applied: Mutex::new(None),
         }
+    }
+
+    pub fn new_live(info: DeviceInfo, pawnio_ok: bool) -> Self {
+        let mut drv = Self::new(info, pawnio_ok);
+        drv.probe_live = true;
+        drv
     }
 
     fn ensure_session(&self) -> Result<(), String> {
@@ -38,10 +44,20 @@ impl IntelMsrDriver {
             .session
             .lock()
             .map_err(|_| "falha de lock em IntelMsrDriver".to_string())?;
-        if guard.is_none() {
-            *guard = Some(PawnIoSession::open_with_module("IntelMSR.bin")?);
+        if guard.is_some() {
+            return Ok(());
         }
-        Ok(())
+        match PawnIoSession::open_with_module("IntelMSR.bin") {
+            Ok(sess) => {
+                self.open_blocked.store(false, Ordering::Relaxed);
+                *guard = Some(sess);
+                Ok(())
+            }
+            Err(e) => {
+                self.open_blocked.store(true, Ordering::Relaxed);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -55,11 +71,14 @@ impl CpuDriver for IntelMsrDriver {
     }
 
     fn is_pawnio_available(&self) -> bool {
-        self.pawnio_ok || crate::hal::cpu::probe_pawnio_driver()
+        self.pawnio_ok || (self.probe_live && crate::hal::cpu::probe_pawnio_driver())
     }
 
     fn read_telemetry(&self) -> CpuTelemetry {
-        let temp_c = if self.is_pawnio_available() && self.ensure_session().is_ok() {
+        let temp_c = if !self.open_blocked.load(Ordering::Relaxed)
+            && self.is_pawnio_available()
+            && self.ensure_session().is_ok()
+        {
             self.session
                 .lock()
                 .ok()

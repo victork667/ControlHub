@@ -47,6 +47,7 @@ pub fn view<'a>(
     state: &'a OverclockCpuState,
     devices: &'a [DeviceInfo],
     live_cpu_temp_c: Option<f32>,
+    service_elevated: bool,
     watchdog_pending: bool,
     mode: AppThemeMode,
 ) -> Element<'a, Message> {
@@ -169,6 +170,33 @@ pub fn view<'a>(
             .width(Length::Fill)
             .style(card_style(mode)),
         );
+    } else if !service_elevated {
+        root = root.push(
+            container(
+                row![
+                    column![
+                        text("PAWNIO ATIVO — ELEVAÇÃO UAC NECESSÁRIA PARA MSR")
+                            .size(12)
+                            .font(FONT_MONO_BOLD)
+                            .color(t.status_warn),
+                        text("O driver kernel PawnIO está instalado no Windows, mas abrir \\\\.\\PawnIO requer que ControlHubService rode como Administrador/SYSTEM.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(4),
+                    horizontal_space(),
+                    button(text("Elevar Serviço (UAC)").size(12).font(FONT_UI_SEMIBOLD))
+                        .padding([7, 13])
+                        .style(primary_button_style(mode))
+                        .on_press(Message::ElevateServiceUac),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .style(card_style(mode)),
+        );
     }
 
     let mut controls = column![
@@ -178,9 +206,19 @@ pub fn view<'a>(
                 .font(FONT_MONO)
                 .color(t.text_muted),
             horizontal_space(),
-            container(text(if pawnio_ok { "MSR ATIVO" } else { "SOMENTE LEITURA" }).size(11).font(FONT_MONO_BOLD))
-                .padding([4, 10])
-                .style(pill_badge_style(mode)),
+            container(
+                text(if pawnio_ok && service_elevated {
+                    "MSR ATIVO"
+                } else if pawnio_ok {
+                    "REQUER ADMIN"
+                } else {
+                    "SOMENTE LEITURA"
+                })
+                .size(11)
+                .font(FONT_MONO_BOLD)
+            )
+            .padding([4, 10])
+            .style(pill_badge_style(mode)),
         ]
         .align_y(Alignment::Center),
         rule::Rule::horizontal(1).style(rule_style(mode)),
@@ -253,7 +291,7 @@ pub fn view<'a>(
     let mut apply_btn = button(text("Aplicar Overclock CPU").size(13).font(FONT_UI_SEMIBOLD))
         .padding([10, 18])
         .style(primary_button_style(mode));
-    if !watchdog_pending && pawnio_ok {
+    if !watchdog_pending && pawnio_ok && service_elevated {
         apply_btn = apply_btn.on_press(Message::ApplyCpuOc);
     }
 

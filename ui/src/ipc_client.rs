@@ -1,5 +1,6 @@
 use std::os::windows::process::CommandExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use shared_types::{
     AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, CpuPowerConfig,
@@ -16,7 +17,10 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-static AUTO_SPAWN_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+const SPAWN_COOLDOWN_MS: u64 = 4_000;
+const UAC_GRACE_MS: u64 = 10_000;
+static LAST_SPAWN_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_UAC_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error, Clone)]
 pub enum IpcClientError {
@@ -53,10 +57,14 @@ impl ServicePipeClient {
                 serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
             }
             Err(IpcClientError::ServiceUnavailable(reason)) => {
-                if !AUTO_SPAWN_ATTEMPTED.swap(true, Ordering::SeqCst)
-                    && try_spawn_sibling_service()
-                {
-                    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                // Breve retry antes de iniciar cópia não elevada (evita corrida durante troca UAC/SCM)
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                if let Ok(val) = self.send_rpc("system.health", serde_json::json!({})).await {
+                    return serde_json::from_value(val)
+                        .map_err(|e| IpcClientError::Protocol(e.to_string()));
+                }
+                if should_try_auto_spawn() && try_spawn_sibling_service() {
+                    tokio::time::sleep(std::time::Duration::from_millis(750)).await;
                     let val = self.send_rpc("system.health", serde_json::json!({})).await?;
                     return serde_json::from_value(val)
                         .map_err(|e| IpcClientError::Protocol(e.to_string()));
@@ -437,6 +445,32 @@ impl ServicePipeClient {
     }
 }
 
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn mark_uac_grace() {
+    LAST_UAC_EPOCH_MS.store(now_epoch_ms(), Ordering::SeqCst);
+}
+
+fn should_try_auto_spawn() -> bool {
+    let now_ms = now_epoch_ms();
+    let uac_ts = LAST_UAC_EPOCH_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(uac_ts) < UAC_GRACE_MS {
+        return false;
+    }
+    let prev = LAST_SPAWN_EPOCH_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < SPAWN_COOLDOWN_MS {
+        return false;
+    }
+    LAST_SPAWN_EPOCH_MS
+        .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+}
+
 fn try_spawn_sibling_service() -> bool {
     let Ok(exe_path) = std::env::current_exe() else {
         return false;
@@ -492,6 +526,7 @@ pub fn request_service_elevation_uac() -> Result<(), String> {
         )
     };
     if (h.0 as isize) > 32 {
+        mark_uac_grace();
         Ok(())
     } else {
         Err("Solicitação UAC cancelada ou recusada pelo usuário.".to_string())
@@ -538,6 +573,7 @@ pub fn launch_setup_environment_uac() -> Result<(), String> {
         )
     };
     if (h.0 as isize) > 32 {
+        mark_uac_grace();
         Ok(())
     } else {
         Err("Execução elevada do instalador cancelada pelo usuário.".to_string())

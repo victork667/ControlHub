@@ -10,6 +10,7 @@ use crate::hal::cpu::{CpuDriver, CpuTelemetry, CpuVendor};
 pub struct AmdSmuDriver {
     info: DeviceInfo,
     pawnio_ok: bool,
+    probe_live: bool,
     applied: Mutex<Option<CpuOcConfig>>,
 }
 
@@ -18,8 +19,15 @@ impl AmdSmuDriver {
         Self {
             info,
             pawnio_ok,
+            probe_live: false,
             applied: Mutex::new(None),
         }
+    }
+
+    pub fn new_live(info: DeviceInfo, pawnio_ok: bool) -> Self {
+        let mut drv = Self::new(info, pawnio_ok);
+        drv.probe_live = true;
+        drv
     }
 }
 
@@ -33,7 +41,7 @@ impl CpuDriver for AmdSmuDriver {
     }
 
     fn is_pawnio_available(&self) -> bool {
-        self.pawnio_ok || crate::hal::cpu::probe_pawnio_driver()
+        self.pawnio_ok || (self.probe_live && crate::hal::cpu::probe_pawnio_driver())
     }
 
     fn read_telemetry(&self) -> CpuTelemetry {

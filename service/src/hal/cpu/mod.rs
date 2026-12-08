@@ -111,7 +111,7 @@ pub trait CpuDriver: Send + Sync {
     fn reset_to_stock(&self) -> Result<(), String>;
 }
 
-/// Verifica se o driver assinado `\\.\PawnIO` está instalado e acessível.
+/// Verifica se o driver assinado `\\.\PawnIO` está instalado e carregado no kernel.
 pub fn probe_pawnio_driver() -> bool {
     unsafe {
         let handle = CreateFileW(
@@ -123,11 +123,14 @@ pub fn probe_pawnio_driver() -> bool {
             FILE_ATTRIBUTE_NORMAL,
             None,
         );
-        if let Ok(h) = handle {
-            let _ = CloseHandle(h);
-            true
-        } else {
-            false
+        match handle {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            // ERROR_ACCESS_DENIED (5) confirma que o driver kernel PawnIO existe e está rodando,
+            // exigindo apenas serviço elevado para abrir handle.
+            Err(err) => err.code() == windows::core::HRESULT::from_win32(5),
         }
     }
 }
@@ -209,8 +212,8 @@ pub fn detect_primary_cpu() -> Box<dyn CpuDriver> {
     };
 
     match vendor {
-        CpuVendor::Amd => Box::new(AmdSmuDriver::new(info, pawnio_ok)),
-        _ => Box::new(IntelMsrDriver::new(info, pawnio_ok)),
+        CpuVendor::Amd => Box::new(AmdSmuDriver::new_live(info, pawnio_ok)),
+        _ => Box::new(IntelMsrDriver::new_live(info, pawnio_ok)),
     }
 }
 

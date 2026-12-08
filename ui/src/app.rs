@@ -174,6 +174,8 @@ pub struct ControlHubApp {
     profiles_state: ProfilesState,
     last_error: Option<String>,
     loading: bool,
+    reconnect_ticks: u8,
+    telemetry_misses: u8,
 }
 
 impl ControlHubApp {
@@ -205,6 +207,8 @@ impl ControlHubApp {
             profiles_state: ProfilesState::default(),
             last_error: None,
             loading: true,
+            reconnect_ticks: 0,
+            telemetry_misses: 0,
         };
         let task = Task::batch([
             window::get_latest().map(Message::WindowIdReady),
@@ -359,6 +363,10 @@ impl ControlHubApp {
                     }
                 }
                 if self.health.is_none() {
+                    self.reconnect_ticks = self.reconnect_ticks.wrapping_add(1);
+                    if self.reconnect_ticks.is_multiple_of(4) {
+                        return Self::refresh_task(self.client.clone());
+                    }
                     return Task::none();
                 }
                 if is_panic_hotkey_pressed() {
@@ -381,12 +389,23 @@ impl ControlHubApp {
                 Task::batch(tasks)
             }
             Message::TelemetryLoaded(Ok(snap)) => {
+                self.telemetry_misses = 0;
                 if self.telemetry_history.len() >= 300 {
                     self.telemetry_history.pop_front();
                 }
                 self.telemetry_history.push_back(snap);
                 self.telemetry_cache.clear();
                 self.gpu_state.fan_cache.clear();
+                Task::none()
+            }
+            Message::TelemetryLoaded(Err(IpcClientError::ServiceUnavailable(reason))) => {
+                self.telemetry_misses = self.telemetry_misses.saturating_add(1);
+                if self.telemetry_misses >= 3 {
+                    self.health = None;
+                    self.env_status = None;
+                    self.last_error = Some(reason);
+                    return Self::refresh_task(self.client.clone());
+                }
                 Task::none()
             }
             Message::TelemetryLoaded(Err(_)) => Task::none(),
@@ -407,9 +426,11 @@ impl ControlHubApp {
             Message::HealthLoaded(Ok(report)) => {
                 self.loading = false;
                 self.last_error = None;
+                self.telemetry_misses = 0;
+                self.reconnect_ticks = 0;
                 let was_offline = self.health.is_none();
                 self.health = Some(report);
-                if was_offline && self.devices.is_empty() {
+                if was_offline || self.devices.is_empty() {
                     let c2 = self.client.clone();
                     let c3 = self.client.clone();
                     let c4 = self.client.clone();
@@ -441,6 +462,7 @@ impl ControlHubApp {
             Message::HealthLoaded(Err(err)) => {
                 self.loading = false;
                 self.health = None;
+                self.env_status = None;
                 self.last_error = Some(err.to_string());
                 Task::none()
             }
@@ -453,12 +475,12 @@ impl ControlHubApp {
                 match request_service_elevation_uac() {
                     Ok(()) => {
                         self.gpu_state.feedback = Some((
-                            "Elevação UAC aceita; reconectando ao serviço privilegiado...".to_string(),
+                            "Elevação UAC solicitada; reconectando assim que o serviço reiniciar...".to_string(),
                             false,
                         ));
                         Task::perform(
                             async {
-                                tokio::time::sleep(Duration::from_millis(1200)).await;
+                                tokio::time::sleep(Duration::from_millis(2200)).await;
                             },
                             |()| Message::DelayedServiceReconnect,
                         )
@@ -469,10 +491,7 @@ impl ControlHubApp {
                     }
                 }
             }
-            Message::DelayedServiceReconnect => {
-                self.health = None;
-                Self::refresh_task(self.client.clone())
-            }
+            Message::DelayedServiceReconnect => Self::refresh_task(self.client.clone()),
             Message::LaunchEnvironmentSetup => {
                 match launch_setup_environment_uac() {
                     Ok(()) => {
@@ -1380,6 +1399,7 @@ impl ControlHubApp {
                 &self.cpu_state,
                 &self.devices,
                 live_cpu_temp,
+                service_elevated,
                 self.watchdog_countdown_s.is_some(),
                 mode,
             ),

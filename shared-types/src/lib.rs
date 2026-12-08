@@ -58,15 +58,28 @@ pub struct ProfileSummary {
     pub updated_at: String,
 }
 
-/// Configuração de estágios de DPI e polling rate para mouse.
+/// Configuração de mouse (controle nativo Windows + suporte HID++ quando disponível).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MouseConfig {
     pub profile_id: String,
     pub device_id: String,
+    pub pointer_speed: u8,
+    pub disable_acceleration: bool,
+    pub scroll_lines: u8,
+    pub swap_buttons: bool,
     pub dpi_stages: Vec<u16>,
     pub active_stage_index: usize,
     pub polling_rate_hz: u16,
     pub debounce_ms: u8,
+}
+
+/// Estado real atual do mouse no Windows (`SystemParametersInfoW`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsMouseState {
+    pub pointer_speed: u8,
+    pub disable_acceleration: bool,
+    pub scroll_lines: u8,
+    pub swap_buttons: bool,
 }
 
 /// Remapeamento de tecla por código HID Usage ID.
@@ -76,16 +89,61 @@ pub struct KeyRemap {
     pub target_usage_id: u16,
 }
 
-/// Configuração de teclado (polling rate, RGB e remapeamentos).
+/// Configuração de teclado (repetição de tecla Windows + QMK/VIA quando disponível).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyboardConfig {
     pub profile_id: String,
     pub device_id: String,
+    pub repeat_delay: u8,
+    pub repeat_speed: u8,
     pub polling_rate_hz: u16,
     pub rgb_mode: String,
     pub rgb_color_hex: String,
     pub brightness_pct: u8,
     pub remaps: Vec<KeyRemap>,
+}
+
+/// Estado real de repetição do teclado no Windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsKeyboardState {
+    pub repeat_delay: u8,
+    pub repeat_speed: u8,
+}
+
+/// Informações e taxas de atualização reais de um monitor Windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorInfo {
+    pub device_name: String,
+    pub friendly_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub current_hz: u32,
+    pub supported_hz: Vec<u32>,
+    pub is_primary: bool,
+}
+
+/// Parâmetros para alterar a taxa de atualização (Hz) de um monitor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetMonitorRefreshParams {
+    pub device_name: String,
+    pub refresh_hz: u32,
+}
+
+/// Configuração real de energia e Turbo Boost da CPU via Windows Power API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuPowerConfig {
+    pub profile_id: String,
+    pub power_plan: String,
+    pub max_processor_pct: u8,
+    pub turbo_boost_enabled: bool,
+}
+
+/// Estado atual do plano de energia e limites da CPU no Windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuPowerState {
+    pub active_plan: String,
+    pub max_processor_pct: u8,
+    pub turbo_boost_enabled: bool,
 }
 
 /// Frequências padrão ISO (Hz) do equalizador paramétrico de 10 bandas.
@@ -112,6 +170,7 @@ pub struct AudioDeviceState {
     pub master_muted: bool,
     pub mic_volume_pct: u8,
     pub mic_muted: bool,
+    pub equalizer_apo_installed: bool,
 }
 
 /// Payload para criação de novo perfil unificado.

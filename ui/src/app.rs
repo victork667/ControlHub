@@ -7,13 +7,15 @@ use iced::widget::{
 };
 use iced::{window, Alignment, Element, Length, Subscription, Task, Theme};
 use shared_types::{
-    AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, DeviceInfo,
-    DeviceKind, FanCurve, FanCurvePoint, GpuOcConfig, HealthReport, KeyboardConfig,
-    MacroDefinition, MouseConfig, ProfileSummary, TelemetrySnapshot,
+    AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, CpuPowerConfig,
+    CpuPowerState, DeviceInfo, DeviceKind, FanCurve, FanCurvePoint, GpuOcConfig, HealthReport,
+    KeyboardConfig, MacroDefinition, MacroStep, MonitorInfo, MouseConfig, ProfileSummary,
+    TelemetrySnapshot, WindowsKeyboardState, WindowsMouseState,
 };
 
 use crate::icons;
 use crate::ipc_client::{IpcClientError, ServicePipeClient};
+use crate::macro_engine::{execute_steps, MacroRuntime};
 use crate::theme::{
     app_root_style, card_style, headerbar_style, hero_card_style, logo_badge_style,
     nav_button_style, pill_badge_style, progress_bar_style, rule_style, secondary_button_style,
@@ -56,20 +58,29 @@ pub enum Message {
     AuditLogsLoaded(Result<Vec<AuditLogEntry>, IpcClientError>),
     MacrosLoaded(Result<Vec<MacroDefinition>, IpcClientError>),
     AudioStateLoaded(Result<AudioDeviceState, IpcClientError>),
+    MouseStateLoaded(Result<WindowsMouseState, IpcClientError>),
+    KeyboardStateLoaded(Result<WindowsKeyboardState, IpcClientError>),
+    MonitorsLoaded(Result<Vec<MonitorInfo>, IpcClientError>),
+    CpuPowerLoaded(Result<CpuPowerState, IpcClientError>),
     SelectPeripheralTab(PeripheralTab),
     SelectMouseDevice(String),
     SelectKeyboardDevice(String),
+    SetMousePointerSpeed(u8),
+    ToggleMouseDisableAccel(bool),
+    SetMouseScrollLines(u8),
+    ToggleMouseSwapButtons(bool),
     SetMouseDpi(u16),
-    SetMousePolling(u16),
-    SetMouseDebounce(u8),
     ApplyMouseConfig,
     MouseApplied(Result<bool, IpcClientError>),
-    SetKeyboardPolling(u16),
+    SetKeyboardRepeatDelay(u8),
+    SetKeyboardRepeatSpeed(u8),
     SetKeyboardRgbMode(String),
-    SetKeyboardRgbHex(String),
     SetKeyboardBrightness(u8),
     ApplyKeyboardConfig,
     KeyboardApplied(Result<bool, IpcClientError>),
+    TestMacro(Vec<MacroStep>),
+    SetMonitorRefresh(String, u32),
+    MonitorRefreshApplied(Result<MonitorInfo, IpcClientError>),
     SetMasterVolume(u8),
     ToggleMasterMute(bool),
     SetMicVolume(u8),
@@ -87,6 +98,11 @@ pub enum Message {
     ApplyFanCurvePreset(Vec<FanCurvePoint>),
     ApplyGpuOc,
     GpuOcApplied(Result<String, IpcClientError>),
+    SetCpuPowerPlan(String),
+    SetCpuMaxPct(u8),
+    ToggleCpuTurbo(bool),
+    ApplyCpuPower,
+    CpuPowerApplied(Result<CpuPowerState, IpcClientError>),
     SetCpuPpt(u16),
     SetCpuTdc(u16),
     SetCpuEdc(u16),
@@ -132,11 +148,13 @@ pub struct ControlHubApp {
     app_rules: Vec<AppProfileRule>,
     audit_logs: Vec<AuditLogEntry>,
     macros: Vec<MacroDefinition>,
+    monitors: Vec<MonitorInfo>,
     audio_state: Option<AudioDeviceState>,
     telemetry_history: VecDeque<TelemetrySnapshot>,
     telemetry_cache: canvas::Cache,
     watchdog_countdown_s: Option<u8>,
     watcher: ActiveWindowWatcher,
+    macro_runtime: MacroRuntime,
     peripherals_state: PeripheralsState,
     gpu_state: OverclockGpuState,
     cpu_state: OverclockCpuState,
@@ -159,11 +177,13 @@ impl ControlHubApp {
             app_rules: Vec::new(),
             audit_logs: Vec::new(),
             macros: Vec::new(),
+            monitors: Vec::new(),
             audio_state: None,
             telemetry_history: VecDeque::with_capacity(300),
             telemetry_cache: canvas::Cache::default(),
             watchdog_countdown_s: None,
             watcher: ActiveWindowWatcher::default(),
+            macro_runtime: MacroRuntime::default(),
             peripherals_state: PeripheralsState::default(),
             gpu_state: OverclockGpuState::default(),
             cpu_state: OverclockCpuState::default(),
@@ -203,7 +223,11 @@ impl ControlHubApp {
         let c3 = client.clone();
         let c4 = client.clone();
         let c5 = client.clone();
-        let c6 = client;
+        let c6 = client.clone();
+        let c7 = client.clone();
+        let c8 = client.clone();
+        let c9 = client.clone();
+        let c10 = client;
         Task::batch([
             Task::perform(async move { c1.fetch_health().await }, Message::HealthLoaded),
             Task::perform(async move { c2.list_devices().await }, Message::DevicesLoaded),
@@ -211,6 +235,10 @@ impl ControlHubApp {
             Task::perform(async move { c4.get_audio_state().await }, Message::AudioStateLoaded),
             Task::perform(async move { c5.list_app_rules().await }, Message::AppRulesLoaded),
             Task::perform(async move { c6.list_audit_logs().await }, Message::AuditLogsLoaded),
+            Task::perform(async move { c7.get_mouse_state().await }, Message::MouseStateLoaded),
+            Task::perform(async move { c8.get_keyboard_state().await }, Message::KeyboardStateLoaded),
+            Task::perform(async move { c9.list_monitors().await }, Message::MonitorsLoaded),
+            Task::perform(async move { c10.get_cpu_power().await }, Message::CpuPowerLoaded),
         ])
     }
 
@@ -288,6 +316,7 @@ impl ControlHubApp {
                 if is_panic_hotkey_pressed() {
                     return self.update(Message::PanicResetAll);
                 }
+                self.macro_runtime.poll_and_execute(&self.macros);
                 let mut tasks = Vec::with_capacity(2);
                 let c1 = self.client.clone();
                 tasks.push(Task::perform(
@@ -339,6 +368,10 @@ impl ControlHubApp {
                     let c5 = self.client.clone();
                     let c6 = self.client.clone();
                     let c7 = self.client.clone();
+                    let c8 = self.client.clone();
+                    let c9 = self.client.clone();
+                    let c10 = self.client.clone();
+                    let c11 = self.client.clone();
                     let active_pid = self.active_profile_id();
                     return Task::batch([
                         Task::perform(async move { c2.list_devices().await }, Message::DevicesLoaded),
@@ -347,6 +380,10 @@ impl ControlHubApp {
                         Task::perform(async move { c5.list_app_rules().await }, Message::AppRulesLoaded),
                         Task::perform(async move { c6.list_audit_logs().await }, Message::AuditLogsLoaded),
                         Task::perform(async move { c7.list_macros(active_pid).await }, Message::MacrosLoaded),
+                        Task::perform(async move { c8.get_mouse_state().await }, Message::MouseStateLoaded),
+                        Task::perform(async move { c9.get_keyboard_state().await }, Message::KeyboardStateLoaded),
+                        Task::perform(async move { c10.list_monitors().await }, Message::MonitorsLoaded),
+                        Task::perform(async move { c11.get_cpu_power().await }, Message::CpuPowerLoaded),
                     ]);
                 }
                 Task::none()
@@ -405,9 +442,39 @@ impl ControlHubApp {
                 Task::none()
             }
             Message::AudioStateLoaded(Err(_)) => Task::none(),
+            Message::MouseStateLoaded(Ok(st)) => {
+                self.peripherals_state.mouse_pointer_speed = st.pointer_speed;
+                self.peripherals_state.mouse_disable_accel = st.disable_acceleration;
+                self.peripherals_state.mouse_scroll_lines = st.scroll_lines;
+                self.peripherals_state.mouse_swap_buttons = st.swap_buttons;
+                Task::none()
+            }
+            Message::MouseStateLoaded(Err(_)) => Task::none(),
+            Message::KeyboardStateLoaded(Ok(st)) => {
+                self.peripherals_state.kb_repeat_delay = st.repeat_delay;
+                self.peripherals_state.kb_repeat_speed = st.repeat_speed;
+                Task::none()
+            }
+            Message::KeyboardStateLoaded(Err(_)) => Task::none(),
+            Message::MonitorsLoaded(Ok(mons)) => {
+                self.monitors = mons;
+                Task::none()
+            }
+            Message::MonitorsLoaded(Err(_)) => Task::none(),
+            Message::CpuPowerLoaded(Ok(st)) => {
+                self.cpu_state.power_plan = st.active_plan;
+                self.cpu_state.max_processor_pct = st.max_processor_pct;
+                self.cpu_state.turbo_boost_enabled = st.turbo_boost_enabled;
+                Task::none()
+            }
+            Message::CpuPowerLoaded(Err(_)) => Task::none(),
             Message::SelectPeripheralTab(tab) => {
                 self.peripherals_state.active_tab = tab;
                 self.peripherals_state.feedback = None;
+                if tab == PeripheralTab::Monitors {
+                    let c = self.client.clone();
+                    return Task::perform(async move { c.list_monitors().await }, Message::MonitorsLoaded);
+                }
                 Task::none()
             }
             Message::SelectMouseDevice(id) => {
@@ -418,25 +485,39 @@ impl ControlHubApp {
                 self.peripherals_state.selected_keyboard_id = Some(id);
                 Task::none()
             }
+            Message::SetMousePointerSpeed(v) => {
+                self.peripherals_state.mouse_pointer_speed = v;
+                Task::none()
+            }
+            Message::ToggleMouseDisableAccel(b) => {
+                self.peripherals_state.mouse_disable_accel = b;
+                Task::none()
+            }
+            Message::SetMouseScrollLines(v) => {
+                self.peripherals_state.mouse_scroll_lines = v;
+                Task::none()
+            }
+            Message::ToggleMouseSwapButtons(b) => {
+                self.peripherals_state.mouse_swap_buttons = b;
+                Task::none()
+            }
             Message::SetMouseDpi(dpi) => {
                 self.peripherals_state.mouse_dpi = dpi;
                 Task::none()
             }
-            Message::SetMousePolling(hz) => {
-                self.peripherals_state.mouse_polling_hz = hz;
-                Task::none()
-            }
-            Message::SetMouseDebounce(ms) => {
-                self.peripherals_state.mouse_debounce_ms = ms;
-                Task::none()
-            }
             Message::ApplyMouseConfig => {
-                let Some(device_id) = self.peripherals_state.selected_mouse_id.clone() else {
-                    return Task::none();
-                };
+                let device_id = self
+                    .peripherals_state
+                    .selected_mouse_id
+                    .clone()
+                    .unwrap_or_else(|| "windows-mouse".to_string());
                 let cfg = MouseConfig {
                     profile_id: self.active_profile_id(),
                     device_id,
+                    pointer_speed: self.peripherals_state.mouse_pointer_speed,
+                    disable_acceleration: self.peripherals_state.mouse_disable_accel,
+                    scroll_lines: self.peripherals_state.mouse_scroll_lines,
+                    swap_buttons: self.peripherals_state.mouse_swap_buttons,
                     dpi_stages: vec![self.peripherals_state.mouse_dpi],
                     active_stage_index: 0,
                     polling_rate_hz: self.peripherals_state.mouse_polling_hz,
@@ -446,27 +527,28 @@ impl ControlHubApp {
                 Task::perform(async move { c.apply_mouse(cfg).await }, Message::MouseApplied)
             }
             Message::MouseApplied(Ok(hw)) => {
-                self.peripherals_state.feedback = Some(if hw {
-                    "Mouse atualizado no hardware e salvo no perfil!".to_string()
+                let msg = if hw {
+                    "Sensibilidade do Windows e DPI HID++ aplicados no mouse!"
                 } else {
-                    "Configuração do mouse salva no perfil (HID padrão somente leitura).".to_string()
-                });
+                    "Velocidade do ponteiro, precisão, scroll e botões aplicados no Windows!"
+                };
+                self.peripherals_state.feedback = Some((msg.to_string(), false));
                 Task::none()
             }
             Message::MouseApplied(Err(e)) => {
-                self.peripherals_state.feedback = Some(format!("Erro ao aplicar mouse: {e}"));
+                self.peripherals_state.feedback = Some((format!("Erro ao aplicar mouse: {e}"), true));
                 Task::none()
             }
-            Message::SetKeyboardPolling(hz) => {
-                self.peripherals_state.kb_polling_hz = hz;
+            Message::SetKeyboardRepeatDelay(v) => {
+                self.peripherals_state.kb_repeat_delay = v;
+                Task::none()
+            }
+            Message::SetKeyboardRepeatSpeed(v) => {
+                self.peripherals_state.kb_repeat_speed = v;
                 Task::none()
             }
             Message::SetKeyboardRgbMode(mode) => {
                 self.peripherals_state.kb_rgb_mode = mode;
-                Task::none()
-            }
-            Message::SetKeyboardRgbHex(hex) => {
-                self.peripherals_state.kb_rgb_hex = hex;
                 Task::none()
             }
             Message::SetKeyboardBrightness(b) => {
@@ -474,12 +556,16 @@ impl ControlHubApp {
                 Task::none()
             }
             Message::ApplyKeyboardConfig => {
-                let Some(device_id) = self.peripherals_state.selected_keyboard_id.clone() else {
-                    return Task::none();
-                };
+                let device_id = self
+                    .peripherals_state
+                    .selected_keyboard_id
+                    .clone()
+                    .unwrap_or_else(|| "windows-keyboard".to_string());
                 let cfg = KeyboardConfig {
                     profile_id: self.active_profile_id(),
                     device_id,
+                    repeat_delay: self.peripherals_state.kb_repeat_delay,
+                    repeat_speed: self.peripherals_state.kb_repeat_speed,
                     polling_rate_hz: self.peripherals_state.kb_polling_hz,
                     rgb_mode: self.peripherals_state.kb_rgb_mode.clone(),
                     rgb_color_hex: self.peripherals_state.kb_rgb_hex.clone(),
@@ -490,15 +576,55 @@ impl ControlHubApp {
                 Task::perform(async move { c.apply_keyboard(cfg).await }, Message::KeyboardApplied)
             }
             Message::KeyboardApplied(Ok(hw)) => {
-                self.peripherals_state.feedback = Some(if hw {
-                    "Teclado atualizado via QMK/VIA e salvo no perfil!".to_string()
+                let msg = if hw {
+                    "Repetição Windows e iluminação QMK/VIA aplicadas no teclado!"
                 } else {
-                    "Configuração do teclado salva no perfil.".to_string()
-                });
+                    "Atraso e velocidade de repetição de tecla aplicados no Windows!"
+                };
+                self.peripherals_state.feedback = Some((msg.to_string(), false));
                 Task::none()
             }
             Message::KeyboardApplied(Err(e)) => {
-                self.peripherals_state.feedback = Some(format!("Erro ao aplicar teclado: {e}"));
+                self.peripherals_state.feedback = Some((format!("Erro ao aplicar teclado: {e}"), true));
+                Task::none()
+            }
+            Message::TestMacro(steps) => {
+                execute_steps(&steps);
+                self.peripherals_state.feedback = Some((
+                    format!("Macro disparada via SendInput ({} passos).", steps.len()),
+                    false,
+                ));
+                Task::none()
+            }
+            Message::SetMonitorRefresh(device_name, refresh_hz) => {
+                let c = self.client.clone();
+                Task::perform(
+                    async move { c.set_monitor_refresh(device_name, refresh_hz).await },
+                    Message::MonitorRefreshApplied,
+                )
+            }
+            Message::MonitorRefreshApplied(Ok(updated)) => {
+                if let Some(slot) = self
+                    .monitors
+                    .iter_mut()
+                    .find(|m| m.device_name == updated.device_name)
+                {
+                    *slot = updated.clone();
+                } else {
+                    self.monitors.push(updated.clone());
+                }
+                self.peripherals_state.feedback = Some((
+                    format!(
+                        "Monitor '{}' alterado para {} Hz!",
+                        updated.friendly_name, updated.current_hz
+                    ),
+                    false,
+                ));
+                Task::none()
+            }
+            Message::MonitorRefreshApplied(Err(e)) => {
+                self.peripherals_state.feedback =
+                    Some((format!("Erro ao alterar Hz do monitor: {e}"), true));
                 Task::none()
             }
             Message::SetMasterVolume(v) => {
@@ -543,11 +669,11 @@ impl ControlHubApp {
             Message::AudioApplied(Ok(audio)) => {
                 self.audio_state = Some(audio);
                 self.peripherals_state.feedback =
-                    Some("Áudio Windows e filtro EQ 10 bandas aplicados!".to_string());
+                    Some(("Áudio Windows e filtro EQ 10 bandas aplicados!".to_string(), false));
                 Task::none()
             }
             Message::AudioApplied(Err(e)) => {
-                self.peripherals_state.feedback = Some(format!("Erro ao aplicar áudio: {e}"));
+                self.peripherals_state.feedback = Some((format!("Erro ao aplicar áudio: {e}"), true));
                 Task::none()
             }
             Message::SetGpuCoreOffset(v) => {
@@ -598,6 +724,11 @@ impl ControlHubApp {
                 let Some(gpu) = self.devices.iter().find(|d| d.kind == DeviceKind::Gpu) else {
                     return Task::none();
                 };
+                let supports_fan = gpu
+                    .capabilities
+                    .get("supports_fan_control")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let cfg = GpuOcConfig {
                     profile_id: self.active_profile_id(),
                     device_id: gpu.id.clone(),
@@ -606,8 +737,8 @@ impl ControlHubApp {
                     power_limit_percent: self.gpu_state.power_limit_pct,
                     temp_limit_celsius: self.gpu_state.temp_limit_c,
                     voltage_offset_mv: 0,
-                    zero_rpm_enabled: self.gpu_state.zero_rpm,
-                    fan_curve: Some(FanCurve {
+                    zero_rpm_enabled: supports_fan && self.gpu_state.zero_rpm,
+                    fan_curve: supports_fan.then(|| FanCurve {
                         fan_index: 0,
                         hysteresis_celsius: 3,
                         step_delay_ms: 1000,
@@ -622,11 +753,55 @@ impl ControlHubApp {
                 if status == "pending_verification" {
                     self.watchdog_countdown_s = Some(30);
                 }
-                self.gpu_state.feedback = Some("Overclock GPU aplicado! Confirme estabilidade.".to_string());
+                self.gpu_state.feedback = Some((
+                    "Overclock GPU aplicado via NVML! Confirme estabilidade.".to_string(),
+                    false,
+                ));
                 Task::none()
             }
             Message::GpuOcApplied(Err(e)) => {
-                self.gpu_state.feedback = Some(format!("Bloqueado / Erro GPU OC: {e}"));
+                self.gpu_state.feedback = Some((format!("Erro GPU OC: {e}"), true));
+                Task::none()
+            }
+            Message::SetCpuPowerPlan(plan) => {
+                self.cpu_state.power_plan = plan;
+                Task::none()
+            }
+            Message::SetCpuMaxPct(pct) => {
+                self.cpu_state.max_processor_pct = pct;
+                Task::none()
+            }
+            Message::ToggleCpuTurbo(enabled) => {
+                self.cpu_state.turbo_boost_enabled = enabled;
+                Task::none()
+            }
+            Message::ApplyCpuPower => {
+                let cfg = CpuPowerConfig {
+                    profile_id: self.active_profile_id(),
+                    power_plan: self.cpu_state.power_plan.clone(),
+                    max_processor_pct: self.cpu_state.max_processor_pct,
+                    turbo_boost_enabled: self.cpu_state.turbo_boost_enabled,
+                };
+                let c = self.client.clone();
+                Task::perform(async move { c.apply_cpu_power(cfg).await }, Message::CpuPowerApplied)
+            }
+            Message::CpuPowerApplied(Ok(st)) => {
+                self.cpu_state.power_plan = st.active_plan.clone();
+                self.cpu_state.max_processor_pct = st.max_processor_pct;
+                self.cpu_state.turbo_boost_enabled = st.turbo_boost_enabled;
+                self.cpu_state.feedback = Some((
+                    format!(
+                        "Energia CPU aplicada no Windows: plano '{}' | Máx {}% | Turbo {}",
+                        st.active_plan,
+                        st.max_processor_pct,
+                        if st.turbo_boost_enabled { "ON" } else { "OFF" }
+                    ),
+                    false,
+                ));
+                Task::none()
+            }
+            Message::CpuPowerApplied(Err(e)) => {
+                self.cpu_state.feedback = Some((format!("Erro Energia CPU: {e}"), true));
                 Task::none()
             }
             Message::SetCpuPpt(v) => {
@@ -684,11 +859,14 @@ impl ControlHubApp {
                 if status == "pending_verification" {
                     self.watchdog_countdown_s = Some(30);
                 }
-                self.cpu_state.feedback = Some("Overclock CPU aplicado! Confirme estabilidade.".to_string());
+                self.cpu_state.feedback = Some((
+                    "Overclock CPU aplicado! Confirme estabilidade.".to_string(),
+                    false,
+                ));
                 Task::none()
             }
             Message::CpuOcApplied(Err(e)) => {
-                self.cpu_state.feedback = Some(format!("Bloqueado / Erro CPU OC: {e}"));
+                self.cpu_state.feedback = Some((format!("Bloqueado / Erro CPU OC: {e}"), true));
                 Task::none()
             }
             Message::ConfirmOcStability => {
@@ -713,11 +891,12 @@ impl ControlHubApp {
                 )
             }
             Message::WatchdogActionDone(Ok(())) => {
-                self.gpu_state.feedback = Some("Estado do Watchdog atualizado!".to_string());
+                self.gpu_state.feedback =
+                    Some(("Estado do Watchdog atualizado (Stock restaurado)!".to_string(), false));
                 Self::refresh_task(self.client.clone())
             }
             Message::WatchdogActionDone(Err(e)) => {
-                self.gpu_state.feedback = Some(format!("Erro Watchdog: {e}"));
+                self.gpu_state.feedback = Some((format!("Erro Watchdog: {e}"), true));
                 Task::none()
             }
             Message::ProfileNameChanged(v) => {
@@ -830,13 +1009,13 @@ impl ControlHubApp {
                 self.peripherals_state.macro_name.clear();
                 self.peripherals_state.macro_trigger.clear();
                 self.peripherals_state.macro_keys.clear();
-                self.peripherals_state.feedback = Some("Macro atualizada!".to_string());
+                self.peripherals_state.feedback = Some(("Macro atualizada!".to_string(), false));
                 let pid = self.active_profile_id();
                 let c = self.client.clone();
                 Task::perform(async move { c.list_macros(pid).await }, Message::MacrosLoaded)
             }
             Message::MacroMutated(Err(e)) => {
-                self.peripherals_state.feedback = Some(format!("Erro na macro: {e}"));
+                self.peripherals_state.feedback = Some((format!("Erro na macro: {e}"), true));
                 Task::none()
             }
             Message::AutoSwitchedByApp(Ok(true)) => {
@@ -1001,12 +1180,14 @@ impl ControlHubApp {
         .align_y(Alignment::Center);
 
         let live_gpu_temp = self.telemetry_history.back().and_then(|s| s.gpu_temp_c);
+        let live_gpu_power = self.telemetry_history.back().and_then(|s| s.gpu_power_w);
 
         let body: Element<'_, Message> = match self.route {
             Route::Dashboard => self.view_dashboard(),
             Route::Peripherals => peripherals::view(
                 &self.peripherals_state,
                 &self.devices,
+                &self.monitors,
                 self.audio_state.as_ref(),
                 &self.macros,
                 mode,
@@ -1015,6 +1196,7 @@ impl ControlHubApp {
                 &self.gpu_state,
                 &self.devices,
                 live_gpu_temp,
+                live_gpu_power,
                 self.watchdog_countdown_s.is_some(),
                 mode,
             ),
@@ -1046,7 +1228,12 @@ impl ControlHubApp {
         let gpu_temp = latest.and_then(|s| s.gpu_temp_c).unwrap_or(0.0);
         let gpu_clock = latest.and_then(|s| s.gpu_core_clock_mhz).unwrap_or(0);
         let gpu_mem = latest.and_then(|s| s.gpu_mem_clock_mhz).unwrap_or(0);
+        let gpu_power = latest.and_then(|s| s.gpu_power_w);
         let gpu_util = latest.and_then(|s| s.gpu_utilization_pct).unwrap_or(0);
+        let gpu_sub = match gpu_power {
+            Some(w) if w > 0.0 => format!("VRAM: {gpu_mem} MHz • {w:.1} W"),
+            _ => format!("VRAM: {gpu_mem} MHz"),
+        };
 
         let metrics_row = row![
             metric_tile(
@@ -1067,7 +1254,7 @@ impl ControlHubApp {
                 "GPU CLOCK",
                 if gpu_clock > 0 { format!("{gpu_clock} MHz") } else { "N/D".to_string() },
                 (gpu_clock as f32 / 2800.0 * 100.0).clamp(0.0, 100.0),
-                &format!("VRAM: {gpu_mem} MHz"),
+                &gpu_sub,
                 mode,
             ),
             metric_tile(

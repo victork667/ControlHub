@@ -44,6 +44,8 @@ impl CoreAudioController {
         let _com = ComGuard::new();
         let (out_name, master_vol, master_muted) = read_endpoint(eRender).unwrap_or((None, 100, false));
         let (in_name, mic_vol, mic_muted) = read_endpoint(eCapture).unwrap_or((None, 100, false));
+        let equalizer_apo_installed =
+            Path::new(r"C:\Program Files\EqualizerAPO\config\config.txt").is_file();
 
         AudioDeviceState {
             default_output_name: out_name,
@@ -52,6 +54,7 @@ impl CoreAudioController {
             master_muted,
             mic_volume_pct: mic_vol,
             mic_muted,
+            equalizer_apo_installed,
         }
     }
 

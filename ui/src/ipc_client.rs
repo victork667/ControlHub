@@ -2,9 +2,10 @@ use std::os::windows::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use shared_types::{
-    AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, CreateProfileParams,
-    DeviceInfo, GpuOcConfig, HealthReport, KeyboardConfig, MacroDefinition, MacroStep, MouseConfig,
-    ProfileSummary, RpcRequest, RpcResponse, TelemetrySnapshot, DEFAULT_PIPE_NAME,
+    AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, CpuPowerConfig,
+    CpuPowerState, CreateProfileParams, DeviceInfo, GpuOcConfig, HealthReport, KeyboardConfig,
+    MacroDefinition, MacroStep, MonitorInfo, MouseConfig, ProfileSummary, RpcRequest, RpcResponse,
+    TelemetrySnapshot, WindowsKeyboardState, WindowsMouseState, DEFAULT_PIPE_NAME,
     MAX_IPC_FRAME_BYTES,
 };
 use thiserror::Error;
@@ -83,6 +84,50 @@ impl ServicePipeClient {
 
     pub async fn get_audio_state(&self) -> Result<AudioDeviceState, IpcClientError> {
         let val = self.send_rpc("audio.get_state", serde_json::json!({})).await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn get_mouse_state(&self) -> Result<WindowsMouseState, IpcClientError> {
+        let val = self.send_rpc("mouse.get_state", serde_json::json!({})).await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn get_keyboard_state(&self) -> Result<WindowsKeyboardState, IpcClientError> {
+        let val = self.send_rpc("keyboard.get_state", serde_json::json!({})).await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn list_monitors(&self) -> Result<Vec<MonitorInfo>, IpcClientError> {
+        let val = self.send_rpc("display.list", serde_json::json!({})).await?;
+        let mons = val
+            .get("monitors")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        serde_json::from_value(mons).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn set_monitor_refresh(
+        &self,
+        device_name: String,
+        refresh_hz: u32,
+    ) -> Result<MonitorInfo, IpcClientError> {
+        let val = self
+            .send_rpc(
+                "display.set_refresh",
+                serde_json::json!({ "device_name": device_name, "refresh_hz": refresh_hz }),
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn get_cpu_power(&self) -> Result<CpuPowerState, IpcClientError> {
+        let val = self.send_rpc("cpu.get_power", serde_json::json!({})).await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn apply_cpu_power(&self, cfg: CpuPowerConfig) -> Result<CpuPowerState, IpcClientError> {
+        let params = serde_json::to_value(cfg).map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        let val = self.send_rpc("cpu.apply_power", params).await?;
         serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
     }
 

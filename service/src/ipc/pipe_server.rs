@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shared_types::{
-    AudioConfig, CpuOcConfig, CreateProfileParams, DriverBackend, GpuOcConfig, HealthReport,
-    KeyboardConfig, MacroStep, MouseConfig, RpcErrorCode, RpcRequest, RpcResponse, WatchdogStatus,
-    MAX_IPC_FRAME_BYTES,
+    AudioConfig, CpuOcConfig, CpuPowerConfig, CreateProfileParams, DriverBackend, GpuOcConfig,
+    HealthReport, KeyboardConfig, MacroStep, MouseConfig, RpcErrorCode, RpcRequest, RpcResponse,
+    SetMonitorRefreshParams, WatchdogStatus, MAX_IPC_FRAME_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -12,7 +12,9 @@ use tracing::{error, info, warn};
 
 use crate::db::repository::SqliteRepository;
 use crate::hal::audio::core_audio::CoreAudioController;
+use crate::hal::cpu::power_plan::CpuPowerController;
 use crate::hal::cpu::CpuDriver;
+use crate::hal::display::DisplayController;
 use crate::hal::gpu::GpuDriver;
 use crate::hal::hid::keyboard::KeyboardHidDriver;
 use crate::hal::hid::mouse::MouseHidDriver;
@@ -127,6 +129,24 @@ pub fn dispatch_request(req: RpcRequest, state: &ServiceState) -> RpcResponse {
             let audio = CoreAudioController::read_state();
             RpcResponse::ok(&req.id, serde_json::to_value(audio).unwrap_or_default())
         }
+        "mouse.get_state" => {
+            let m = MouseHidDriver::read_windows_state();
+            RpcResponse::ok(&req.id, serde_json::to_value(m).unwrap_or_default())
+        }
+        "keyboard.get_state" => {
+            let k = KeyboardHidDriver::read_windows_state();
+            RpcResponse::ok(&req.id, serde_json::to_value(k).unwrap_or_default())
+        }
+        "display.list" => {
+            let monitors = DisplayController::list_monitors();
+            RpcResponse::ok(&req.id, serde_json::json!({ "monitors": monitors }))
+        }
+        "display.set_refresh" => handle_set_display_refresh(&req.id, req.params, state),
+        "cpu.get_power" => {
+            let p = CpuPowerController::read_state();
+            RpcResponse::ok(&req.id, serde_json::to_value(p).unwrap_or_default())
+        }
+        "cpu.apply_power" => handle_apply_cpu_power(&req.id, req.params, state),
         "peripheral.apply_mouse" => handle_apply_mouse(&req.id, req.params, state),
         "peripheral.apply_keyboard" => handle_apply_keyboard(&req.id, req.params, state),
         "peripheral.apply_audio" => handle_apply_audio(&req.id, req.params, state),
@@ -429,7 +449,17 @@ fn handle_apply_mouse(id: &str, params: serde_json::Value, state: &ServiceState)
         );
     }
 
-    let hardware_written = MouseHidDriver::apply(&cfg).unwrap_or(false);
+    let hardware_written = match MouseHidDriver::apply(&cfg) {
+        Ok(hw) => hw,
+        Err(reason) => {
+            return RpcResponse::err(
+                id,
+                RpcErrorCode::DriverIoFailure,
+                "E_DRIVER_IO_FAILURE",
+                Some(serde_json::json!({ "reason": reason })),
+            );
+        }
+    };
     let json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string());
     if let Err(err) = state
         .repo
@@ -482,7 +512,17 @@ fn handle_apply_keyboard(id: &str, params: serde_json::Value, state: &ServiceSta
         );
     }
 
-    let hardware_written = KeyboardHidDriver::apply(&cfg).unwrap_or(false);
+    let hardware_written = match KeyboardHidDriver::apply(&cfg) {
+        Ok(hw) => hw,
+        Err(reason) => {
+            return RpcResponse::err(
+                id,
+                RpcErrorCode::DriverIoFailure,
+                "E_DRIVER_IO_FAILURE",
+                Some(serde_json::json!({ "reason": reason })),
+            );
+        }
+    };
     let json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string());
     if let Err(err) = state
         .repo
@@ -808,6 +848,80 @@ fn handle_delete_macro(id: &str, params: serde_json::Value, state: &ServiceState
             RpcErrorCode::InternalError,
             "INTERNAL_ERROR",
             Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+fn handle_set_display_refresh(
+    id: &str,
+    params: serde_json::Value,
+    state: &ServiceState,
+) -> RpcResponse {
+    let req: SetMonitorRefreshParams = match serde_json::from_value(params) {
+        Ok(p) => p,
+        Err(e) => {
+            return RpcResponse::err(
+                id,
+                RpcErrorCode::ValidationError,
+                "VALIDATION_ERROR",
+                Some(serde_json::json!({ "reason": e.to_string() })),
+            );
+        }
+    };
+    match DisplayController::set_refresh_rate(&req.device_name, req.refresh_hz) {
+        Ok(mon) => {
+            let _ = state.repo.log_audit(
+                "user_ui",
+                "display.set_refresh",
+                &req.device_name,
+                "{}",
+                &serde_json::json!({ "refresh_hz": req.refresh_hz }).to_string(),
+                "success",
+            );
+            RpcResponse::ok(id, serde_json::to_value(mon).unwrap_or_default())
+        }
+        Err(reason) => RpcResponse::err(
+            id,
+            RpcErrorCode::DriverIoFailure,
+            "E_DRIVER_IO_FAILURE",
+            Some(serde_json::json!({ "reason": reason })),
+        ),
+    }
+}
+
+fn handle_apply_cpu_power(
+    id: &str,
+    params: serde_json::Value,
+    state: &ServiceState,
+) -> RpcResponse {
+    let cfg: CpuPowerConfig = match serde_json::from_value(params) {
+        Ok(c) => c,
+        Err(e) => {
+            return RpcResponse::err(
+                id,
+                RpcErrorCode::ValidationError,
+                "VALIDATION_ERROR",
+                Some(serde_json::json!({ "reason": e.to_string() })),
+            );
+        }
+    };
+    match CpuPowerController::apply(&cfg) {
+        Ok(new_state) => {
+            let _ = state.repo.log_audit(
+                "user_ui",
+                "cpu.apply_power",
+                &cfg.profile_id,
+                "{}",
+                &serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string()),
+                "success",
+            );
+            RpcResponse::ok(id, serde_json::to_value(new_state).unwrap_or_default())
+        }
+        Err(reason) => RpcResponse::err(
+            id,
+            RpcErrorCode::DriverIoFailure,
+            "E_DRIVER_IO_FAILURE",
+            Some(serde_json::json!({ "reason": reason })),
         ),
     }
 }

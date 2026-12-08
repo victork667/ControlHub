@@ -239,6 +239,21 @@ impl SqliteRepository {
         payload_json: &str,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let fallback_kind = match config_kind {
+            "mouse_dpi" => "mouse",
+            "audio_eq" => "headset",
+            _ => "keyboard",
+        };
+        let fallback_name = match fallback_kind {
+            "mouse" => "Windows Pointer & Mouse",
+            "headset" => "Windows Core Audio",
+            _ => "Windows Keyboard",
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO devices (id, kind, vendor_id, product_id, display_name, driver_backend)
+             VALUES (?1, ?2, '0000', '0000', ?3, 'hid_generic')",
+            params![device_id, fallback_kind, fallback_name],
+        )?;
         let id = Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO peripheral_configs (id, profile_id, device_id, config_kind, payload_json, updated_at)

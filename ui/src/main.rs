@@ -1,6 +1,7 @@
 mod app;
 mod icons;
 mod ipc_client;
+mod macro_engine;
 mod theme;
 mod views;
 mod watcher;

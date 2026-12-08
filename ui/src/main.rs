@@ -3,6 +3,7 @@ mod icons;
 mod ipc_client;
 mod macro_engine;
 mod theme;
+mod tray;
 mod views;
 mod watcher;
 mod widgets;

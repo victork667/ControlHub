@@ -2,16 +2,19 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use shared_types::{
-    AudioConfig, CpuOcConfig, CpuPowerConfig, CreateProfileParams, DriverBackend, GpuOcConfig,
-    HealthReport, KeyboardConfig, MacroStep, MouseConfig, RpcErrorCode, RpcRequest, RpcResponse,
-    SetMonitorRefreshParams, WatchdogStatus, MAX_IPC_FRAME_BYTES,
+    AudioConfig, CpuOcConfig, CpuPowerConfig, CreateProfileParams, DriverBackend,
+    EnvironmentStatus, GpuOcConfig, HealthReport, KeyboardConfig, MacroStep, MouseConfig,
+    RpcErrorCode, RpcRequest, RpcResponse, SetMonitorRefreshParams, WatchdogStatus,
+    MAX_IPC_FRAME_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+use tokio::net::windows::named_pipe::NamedPipeServer;
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::db::repository::SqliteRepository;
-use crate::hal::audio::core_audio::CoreAudioController;
+use crate::hal::audio::core_audio::{check_equalizer_apo_status, CoreAudioController};
+use crate::hal::cpu::pawnio::probe_diagnostics;
 use crate::hal::cpu::power_plan::CpuPowerController;
 use crate::hal::cpu::CpuDriver;
 use crate::hal::display::DisplayController;
@@ -19,8 +22,10 @@ use crate::hal::gpu::GpuDriver;
 use crate::hal::hid::keyboard::KeyboardHidDriver;
 use crate::hal::hid::mouse::MouseHidDriver;
 use crate::hal::hid::HidManager;
+use crate::ipc::security::{create_secure_pipe_instance, is_process_elevated};
 use crate::safety::clamps::HardwareClampValidator;
 use crate::safety::watchdog::OcBootWatchdog;
+use crate::scm::query_scm_status;
 use crate::telemetry::collector::TelemetryCollector;
 
 /// Estado compartilhado atendido pelo servidor JSON-RPC.
@@ -33,6 +38,8 @@ pub struct ServiceState {
     pub gpu: Option<Arc<dyn GpuDriver>>,
     pub cpu: Option<Arc<dyn CpuDriver>>,
     pub telemetry: Arc<TelemetryCollector>,
+    pub running_as_service: bool,
+    pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 /// Servidor Named Pipe JSON-RPC 2.0 com enquadramento `u32_le + UTF-8 JSON`.
@@ -47,30 +54,34 @@ impl JsonRpcServer {
         }
     }
 
-    /// Executa o loop de aceitação de conexões no Named Pipe até cancelamento.
-    pub async fn run(&self) -> std::io::Result<()> {
-        let mut server = create_pipe_instance(&self.state.pipe_name, true)?;
-        info!(pipe = %self.state.pipe_name, "Named Pipe JSON-RPC escutando");
+    /// Executa o loop de aceitação de conexões no Named Pipe até sinal de desligamento.
+    pub async fn run_until(&self, mut shutdown_rx: watch::Receiver<bool>) -> std::io::Result<()> {
+        let mut server = create_secure_pipe_instance(&self.state.pipe_name, true)?;
+        info!(pipe = %self.state.pipe_name, "Named Pipe JSON-RPC seguro escutando");
 
         loop {
-            server.connect().await?;
-            let connected = server;
-            server = create_pipe_instance(&self.state.pipe_name, false)?;
-
-            let state = Arc::clone(&self.state);
-            tokio::spawn(async move {
-                if let Err(err) = handle_connection(connected, state).await {
-                    warn!(error = %err, "Conexão Named Pipe encerrada com erro");
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        info!("Encerrando JsonRpcServer por sinal de desligamento");
+                        return Ok(());
+                    }
                 }
-            });
+                res = server.connect() => {
+                    res?;
+                    let connected = server;
+                    server = create_secure_pipe_instance(&self.state.pipe_name, false)?;
+
+                    let state = Arc::clone(&self.state);
+                    tokio::spawn(async move {
+                        if let Err(err) = handle_connection(connected, state).await {
+                            warn!(error = %err, "Conexão Named Pipe encerrada com erro");
+                        }
+                    });
+                }
+            }
         }
     }
-}
-
-fn create_pipe_instance(pipe_name: &str, first: bool) -> std::io::Result<NamedPipeServer> {
-    let mut opts = ServerOptions::new();
-    opts.first_pipe_instance(first);
-    opts.create(pipe_name)
 }
 
 async fn handle_connection(
@@ -120,6 +131,8 @@ async fn handle_connection(
 pub fn dispatch_request(req: RpcRequest, state: &ServiceState) -> RpcResponse {
     match req.method.as_str() {
         "system.health" => handle_health(&req.id, state),
+        "system.environment" => handle_environment(&req.id, state),
+        "system.shutdown" => handle_shutdown(&req.id, state),
         "device.list" => handle_list_devices(&req.id, state),
         "telemetry.get_snapshot" => {
             let snap = state.telemetry.collect_snapshot();
@@ -163,6 +176,7 @@ pub fn dispatch_request(req: RpcRequest, state: &ServiceState) -> RpcResponse {
         "profile.delete_app_rule" => handle_delete_app_rule(&req.id, req.params, state),
         "profile.activate_by_app" => handle_activate_by_app(&req.id, req.params, state),
         "profile.export" => handle_export_profile(&req.id, req.params, state),
+        "profile.import" => handle_import_profile(&req.id, req.params, state),
         "macro.list" => handle_list_macros(&req.id, req.params, state),
         "macro.save" => handle_save_macro(&req.id, req.params, state),
         "macro.delete" => handle_delete_macro(&req.id, req.params, state),
@@ -217,9 +231,48 @@ fn handle_health(id: &str, state: &ServiceState) -> RpcResponse {
         watchdog_status,
         active_profile_id,
         loaded_backends: backends,
+        is_elevated: is_process_elevated(),
+        running_as_service: state.running_as_service,
     };
 
     RpcResponse::ok(id, serde_json::to_value(report).unwrap_or_default())
+}
+
+fn handle_environment(id: &str, state: &ServiceState) -> RpcResponse {
+    let (service_scm_installed, service_scm_running) = query_scm_status();
+    let pawnio = probe_diagnostics();
+    let (equalizer_apo_installed, equalizer_apo_linked) = check_equalizer_apo_status();
+    let status = EnvironmentStatus {
+        service_elevated: is_process_elevated(),
+        service_scm_installed,
+        service_scm_running,
+        pawnio_installed: pawnio.driver_device_ok,
+        pawnio_lib_present: pawnio.lib_present,
+        pawnio_modules_present: pawnio.modules_present,
+        equalizer_apo_installed,
+        equalizer_apo_linked,
+        eq_config_path: state
+            .data_dir
+            .join("controlhub_eq.txt")
+            .display()
+            .to_string(),
+    };
+    RpcResponse::ok(id, serde_json::to_value(status).unwrap_or_default())
+}
+
+fn handle_shutdown(id: &str, state: &ServiceState) -> RpcResponse {
+    if state.running_as_service {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "reason": "ControlHubService SCM deve ser parado via gerenciador de serviços" })),
+        );
+    }
+    if let Some(ref tx) = state.shutdown_tx {
+        let _ = tx.send(true);
+    }
+    RpcResponse::ok(id, serde_json::json!({ "shutting_down": true }))
 }
 
 fn handle_list_devices(id: &str, state: &ServiceState) -> RpcResponse {
@@ -569,6 +622,9 @@ fn handle_apply_audio(id: &str, params: serde_json::Value, state: &ServiceState)
     match CoreAudioController::apply(&cfg, &state.data_dir) {
         Ok(audio_state) => {
             let json = serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".to_string());
+            let _ = state
+                .repo
+                .save_peripheral_config(&cfg.profile_id, "windows-audio", "audio_eq", &json);
             let _ = state.repo.log_audit(
                 "user_ui",
                 "peripheral.apply_audio",
@@ -633,7 +689,10 @@ fn handle_activate_profile(id: &str, params: serde_json::Value, state: &ServiceS
         );
     };
     match state.repo.activate_profile(profile_id) {
-        Ok(()) => RpcResponse::ok(id, serde_json::json!({ "activated": true, "profile_id": profile_id })),
+        Ok(()) => {
+            reapply_profile_bundle(profile_id, state);
+            RpcResponse::ok(id, serde_json::json!({ "activated": true, "profile_id": profile_id }))
+        }
         Err(err) => RpcResponse::err(
             id,
             RpcErrorCode::ValidationError,
@@ -742,6 +801,7 @@ fn handle_activate_by_app(id: &str, params: serde_json::Value, state: &ServiceSt
                     Some(serde_json::json!({ "reason": err.to_string() })),
                 );
             }
+            reapply_profile_bundle(&profile_id, state);
             let _ = state.repo.log_audit(
                 "auto_watcher",
                 "profile.activate_by_app",
@@ -779,6 +839,52 @@ fn handle_export_profile(id: &str, params: serde_json::Value, state: &ServiceSta
             "VALIDATION_ERROR",
             Some(serde_json::json!({ "reason": err.to_string() })),
         ),
+    }
+}
+
+fn handle_import_profile(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let payload = params.get("bundle").cloned().unwrap_or(params);
+    match state.repo.import_profile_json(&payload) {
+        Ok(profile) => {
+            let _ = state.repo.log_audit(
+                "user_ui",
+                "profile.import",
+                &profile.id,
+                "{}",
+                &serde_json::to_string(&profile).unwrap_or_else(|_| "{}".to_string()),
+                "success",
+            );
+            RpcResponse::ok(id, serde_json::to_value(profile).unwrap_or_default())
+        }
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+/// Reaplica configurações salvas do perfil (mouse, teclado, áudio/EQ e plano de energia CPU).
+pub fn reapply_profile_bundle(profile_id: &str, state: &ServiceState) {
+    let Ok(bundle) = state.repo.load_profile_bundle(profile_id) else {
+        return;
+    };
+    if let Some(ref m) = bundle.mouse {
+        if MouseHidDriver::validate(m).is_ok() {
+            let _ = MouseHidDriver::apply(m);
+        }
+    }
+    if let Some(ref k) = bundle.keyboard {
+        if KeyboardHidDriver::validate(k).is_ok() {
+            let _ = KeyboardHidDriver::apply(k);
+        }
+    }
+    if let Some(ref a) = bundle.audio {
+        let _ = CoreAudioController::apply(a, &state.data_dir);
+    }
+    if let Some(ref cp) = bundle.cpu_power {
+        let _ = CpuPowerController::apply(cp);
     }
 }
 
@@ -907,6 +1013,7 @@ fn handle_apply_cpu_power(
     };
     match CpuPowerController::apply(&cfg) {
         Ok(new_state) => {
+            let _ = state.repo.save_cpu_power_preset(&cfg);
             let _ = state.repo.log_audit(
                 "user_ui",
                 "cpu.apply_power",
@@ -977,6 +1084,8 @@ mod tests {
             gpu: None,
             cpu: None,
             telemetry,
+            running_as_service: false,
+            shutdown_tx: None,
         };
 
         let health_req = RpcRequest::new("1", "system.health", serde_json::json!({}));
@@ -1023,6 +1132,8 @@ mod tests {
             gpu: Some(gpu),
             cpu: None,
             telemetry,
+            running_as_service: false,
+            shutdown_tx: None,
         };
 
         let req = RpcRequest::new(
@@ -1073,6 +1184,8 @@ mod tests {
             gpu: None,
             cpu: Some(cpu),
             telemetry,
+            running_as_service: false,
+            shutdown_tx: None,
         };
 
         let req = RpcRequest::new(

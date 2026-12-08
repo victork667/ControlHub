@@ -46,6 +46,7 @@ impl Default for OverclockCpuState {
 pub fn view<'a>(
     state: &'a OverclockCpuState,
     devices: &'a [DeviceInfo],
+    live_cpu_temp_c: Option<f32>,
     watchdog_pending: bool,
     mode: AppThemeMode,
 ) -> Element<'a, Message> {
@@ -74,6 +75,10 @@ pub fn view<'a>(
     .padding(4)
     .style(segmented_group_style(mode));
 
+    let temp_badge = live_cpu_temp_c
+        .map(|c| format!("{c:.0} °C"))
+        .unwrap_or_else(|| "-- °C".to_string());
+
     let power_card = container(
         column![
             row![
@@ -82,10 +87,14 @@ pub fn view<'a>(
                     .font(FONT_MONO)
                     .color(t.text_muted),
                 horizontal_space(),
+                container(text(temp_badge).size(11).font(FONT_MONO_BOLD))
+                    .padding([4, 8])
+                    .style(pill_badge_style(mode)),
                 container(text(cpu_name).size(12).font(FONT_MONO_BOLD))
                     .padding([4, 10])
                     .style(pill_badge_style(mode)),
             ]
+            .spacing(6)
             .align_y(Alignment::Center),
             rule::Rule::horizontal(1).style(rule_style(mode)),
             row![
@@ -142,16 +151,18 @@ pub fn view<'a>(
                             .size(12)
                             .font(FONT_MONO_BOLD)
                             .color(t.status_warn),
-                        text("Para liberar ajustes de PBO2 / PL1-PL2 / Tensão com segurança no Windows 11 (HVCI ativo), instale o driver assinado PawnIO.")
+                        text("Para liberar ajustes de PBO2 / PL1-PL2 e temperatura via MSR com segurança no Windows 11 (HVCI ativo), instale PawnIO + módulos.")
                             .size(12)
                             .color(t.text_muted),
                     ]
                     .spacing(4),
                     horizontal_space(),
-                    container(text("PROTEGIDO").size(11).font(FONT_MONO))
-                        .padding([4, 10])
-                        .style(pill_badge_style(mode)),
+                    button(text("Instalar Ambiente (Admin)").size(12).font(FONT_UI_SEMIBOLD))
+                        .padding([7, 13])
+                        .style(primary_button_style(mode))
+                        .on_press(Message::LaunchEnvironmentSetup),
                 ]
+                .spacing(12)
                 .align_y(Alignment::Center),
             )
             .padding(16)

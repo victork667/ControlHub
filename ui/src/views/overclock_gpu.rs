@@ -49,6 +49,7 @@ pub fn view<'a>(
     devices: &'a [DeviceInfo],
     live_temp_c: Option<f32>,
     live_power_w: Option<f32>,
+    service_elevated: bool,
     watchdog_pending: bool,
     mode: AppThemeMode,
 ) -> Element<'a, Message> {
@@ -271,7 +272,36 @@ pub fn view<'a>(
     ]
     .align_y(Alignment::Center);
 
-    let mut root = column![row![controls_col, curve_col].spacing(14), footer].spacing(16);
+    let mut root = column![].spacing(16);
+    if !service_elevated {
+        root = root.push(
+            container(
+                row![
+                    column![
+                        text("SERVIÇO SEM PRIVILÉGIO ADMINISTRATIVO — NVML GPU OC BLOQUEADO")
+                            .size(12)
+                            .font(FONT_MONO_BOLD)
+                            .color(t.status_warn),
+                        text("Leitura de temperatura/watts funciona normalmente, mas alterar Core/Memory Offset e Power Limit via NVML exige elevar o ControlHubService.")
+                            .size(12)
+                            .color(t.text_muted),
+                    ]
+                    .spacing(3),
+                    horizontal_space(),
+                    button(text("Elevar Serviço (UAC)").size(12).font(FONT_UI_SEMIBOLD))
+                        .padding([8, 14])
+                        .style(primary_button_style(mode))
+                        .on_press(Message::ElevateServiceUac),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .style(card_style(mode)),
+        );
+    }
+    root = root.push(row![controls_col, curve_col].spacing(14)).push(footer);
     if let Some((msg, is_err)) = &state.feedback {
         let color = if *is_err { t.status_err } else { t.status_ok };
         root = root.push(

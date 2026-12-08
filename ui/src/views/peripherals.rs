@@ -553,6 +553,7 @@ fn view_audio<'a>(
         .and_then(|a| a.default_input_name.as_deref())
         .unwrap_or("Microfone padrão não detectado");
     let apo_ok = audio.is_some_and(|a| a.equalizer_apo_installed);
+    let apo_linked = audio.is_some_and(|a| a.equalizer_apo_linked);
 
     let output_card = container(
         column![
@@ -647,14 +648,37 @@ fn view_audio<'a>(
     .spacing(6)
     .align_y(Alignment::Center);
 
-    let apo_banner = if apo_ok {
-        text("EqualizerAPO detectado: o filtro paramétrico é aplicado no áudio do Windows.")
+    let apo_banner: Element<'a, Message> = if apo_ok && apo_linked {
+        text("EqualizerAPO detectado e vinculado: filtro paramétrico ativo no áudio do Windows.")
             .size(11)
             .color(t.status_ok)
+            .into()
+    } else if apo_ok {
+        row![
+            text("EqualizerAPO instalado, mas ainda sem vínculo 'Include: controlhub_eq.txt' em config.txt (requer Admin).")
+                .size(11)
+                .color(t.status_warn),
+            horizontal_space(),
+            button(text("Vincular / Configurar (Admin)").size(11).font(FONT_UI_SEMIBOLD))
+                .padding([5, 10])
+                .style(secondary_button_style(mode))
+                .on_press(Message::LaunchEnvironmentSetup),
+        ]
+        .align_y(Alignment::Center)
+        .into()
     } else {
-        text("Aviso: EqualizerAPO não está instalado neste PC — Volume/Mic/Mudo funcionam 100%, mas o EQ paramétrico exige instalar EqualizerAPO.")
-            .size(11)
-            .color(t.status_warn)
+        row![
+            text("EqualizerAPO não instalado — Volume/Mic/Mudo funcionam 100%, EQ 10 bandas exige EqualizerAPO.")
+                .size(11)
+                .color(t.status_warn),
+            horizontal_space(),
+            button(text("Instalar EqualizerAPO (Admin)").size(11).font(FONT_UI_SEMIBOLD))
+                .padding([5, 10])
+                .style(secondary_button_style(mode))
+                .on_press(Message::LaunchEnvironmentSetup),
+        ]
+        .align_y(Alignment::Center)
+        .into()
     };
 
     let eq_card = container(

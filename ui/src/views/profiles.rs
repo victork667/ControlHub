@@ -2,7 +2,7 @@ use iced::widget::{
     button, column, container, horizontal_space, row, rule, scrollable, text, text_input,
 };
 use iced::{Alignment, Element, Length};
-use shared_types::{AppProfileRule, ProfileSummary};
+use shared_types::{AppProfileRule, AuditLogEntry, ProfileSummary};
 
 use crate::app::Message;
 use crate::icons;
@@ -17,13 +17,15 @@ pub struct ProfilesState {
     pub new_name: String,
     pub new_description: String,
     pub new_rule_exe: String,
-    pub feedback: Option<String>,
+    pub import_input: String,
+    pub feedback: Option<(String, bool)>,
 }
 
 pub fn view<'a>(
     state: &'a ProfilesState,
     profiles: &'a [ProfileSummary],
     rules: &'a [AppProfileRule],
+    audit_logs: &'a [AuditLogEntry],
     mode: AppThemeMode,
 ) -> Element<'a, Message> {
     let t = mode.tokens();
@@ -111,7 +113,29 @@ pub fn view<'a>(
         }
     }
 
-    let left_col = column![create_box, list].spacing(16).width(Length::FillPortion(3));
+    let import_box = container(
+        column![
+            text("IMPORTAR PERFIL (.controlhub.json)").size(11).font(FONT_MONO).color(t.text_muted),
+            row![
+                text_input("Nome do arquivo em Downloads, caminho completo ou JSON...", &state.import_input)
+                    .padding(10)
+                    .style(text_input_style(mode))
+                    .on_input(Message::ProfileImportChanged),
+                button(text("Importar").size(12).font(FONT_UI_SEMIBOLD))
+                    .padding([10, 16])
+                    .style(secondary_button_style(mode))
+                    .on_press(Message::ImportProfile),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .style(card_style(mode));
+
+    let left_col = column![create_box, import_box, list].spacing(16).width(Length::FillPortion(3));
 
     // Coluna Direita: Regras por .exe
     let mut rules_col = column![
@@ -171,10 +195,50 @@ pub fn view<'a>(
         );
     }
 
-    let mut root = column![row![left_col, rules_col].spacing(16)].spacing(14);
-    if let Some(msg) = &state.feedback {
+    let mut audit_list = column![
+        text("TRILHA DE AUDITORIA (SQLITE)").size(11).font(FONT_MONO).color(t.text_muted),
+        rule::Rule::horizontal(1).style(rule_style(mode)),
+    ]
+    .spacing(8);
+    if audit_logs.is_empty() {
+        audit_list = audit_list.push(
+            text("Nenhum evento de hardware registrado ainda.")
+                .size(12)
+                .color(t.text_muted),
+        );
+    } else {
+        for log in audit_logs.iter().take(12) {
+            let out_color = match log.outcome.as_str() {
+                "success" => t.status_ok,
+                "rolled_back" | "rejected" => t.status_err,
+                _ => t.status_warn,
+            };
+            audit_list = audit_list.push(
+                row![
+                    text(&log.timestamp).size(11).font(FONT_MONO).color(t.text_muted),
+                    text(&log.actor).size(11).font(FONT_MONO_BOLD),
+                    text(&log.action).size(11).font(FONT_MONO),
+                    horizontal_space(),
+                    text(&log.target_id).size(11).font(FONT_MONO).color(t.text_muted),
+                    container(text(&log.outcome).size(10).font(FONT_MONO_BOLD).color(out_color))
+                        .padding([2, 8])
+                        .style(pill_badge_style(mode)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+    let audit_card = container(audit_list)
+        .padding(18)
+        .width(Length::Fill)
+        .style(card_style(mode));
+
+    let mut root = column![row![left_col, rules_col].spacing(16), audit_card].spacing(14);
+    if let Some((msg, is_err)) = &state.feedback {
+        let color = if *is_err { t.status_err } else { t.status_ok };
         root = root.push(
-            container(text(msg).size(13).font(FONT_MONO).color(t.status_ok))
+            container(text(msg).size(13).font(FONT_MONO).color(color))
                 .padding([10, 14])
                 .width(Length::Fill)
                 .style(card_style(mode)),

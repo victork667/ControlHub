@@ -3,9 +3,10 @@ use std::sync::Mutex;
 use shared_types::{CpuOcConfig, DeviceInfo};
 use tracing::{info, warn};
 
+use crate::hal::cpu::pawnio::PawnIoSession;
 use crate::hal::cpu::{CpuDriver, CpuTelemetry, CpuVendor};
 
-/// Driver AMD Ryzen PBO2 / SMU (requer `PawnIO` para escrita em hardware).
+/// Driver AMD Ryzen PBO2 / SMU (usa `PawnIOLib.dll` + `RyzenSMU.bin`).
 pub struct AmdSmuDriver {
     info: DeviceInfo,
     pawnio_ok: bool,
@@ -32,7 +33,7 @@ impl CpuDriver for AmdSmuDriver {
     }
 
     fn is_pawnio_available(&self) -> bool {
-        self.pawnio_ok
+        self.pawnio_ok || crate::hal::cpu::probe_pawnio_driver()
     }
 
     fn read_telemetry(&self) -> CpuTelemetry {
@@ -44,9 +45,10 @@ impl CpuDriver for AmdSmuDriver {
     }
 
     fn apply_oc(&self, cfg: &CpuOcConfig) -> Result<(), String> {
-        if !self.pawnio_ok {
-            return Err("driver PawnIO não instalado; CPU OC bloqueado por segurança".to_string());
+        if !self.is_pawnio_available() {
+            return Err("driver \\\\.\\PawnIO não instalado; CPU OC bloqueado por segurança".to_string());
         }
+        let _sess = PawnIoSession::open_with_module("RyzenSMU.bin")?;
         let mut guard = self
             .applied
             .lock()
@@ -57,7 +59,7 @@ impl CpuDriver for AmdSmuDriver {
             edc = ?cfg.edc_amps,
             boost_mhz = ?cfg.boost_override_mhz,
             vcore_mv = cfg.core_voltage_offset_mv,
-            "Preset AMD PBO2/SMU aplicado"
+            "Sessão RyzenSMU validada via PawnIO"
         );
         *guard = Some(cfg.clone());
         Ok(())

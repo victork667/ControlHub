@@ -10,6 +10,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const INITIAL_MIGRATION_SQL: &str = include_str!("migrations/001_initial.sql");
+const MIGRATION_002_SQL: &str = include_str!("migrations/002_cpu_power.sql");
 pub const STOCK_PROFILE_ID: &str = "00000000-0000-4000-8000-000000000001";
 
 #[derive(Debug, Error)]
@@ -46,12 +47,20 @@ impl SqliteRepository {
         Ok(repo)
     }
 
+    pub(super) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
+        self.conn.lock().map_err(|_| DbError::PoisonedLock)
+    }
+
     fn run_migrations(&self) -> Result<(), DbError> {
         let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version < 1 {
             conn.execute_batch(INITIAL_MIGRATION_SQL)?;
             conn.pragma_update(None, "user_version", 1)?;
+        }
+        if version < 2 {
+            conn.execute_batch(MIGRATION_002_SQL)?;
+            conn.pragma_update(None, "user_version", 2)?;
         }
         Ok(())
     }
@@ -551,40 +560,6 @@ impl SqliteRepository {
         let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
         conn.execute("DELETE FROM macros WHERE id = ?1", params![macro_id])?;
         Ok(())
-    }
-
-    /// Exporta um perfil e seus presets como JSON consolidado.
-    pub fn export_profile_json(&self, profile_id: &str) -> Result<serde_json::Value, DbError> {
-        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
-        let (name, description): (String, String) = conn
-            .query_row(
-                "SELECT name, description FROM profiles WHERE id = ?1",
-                params![profile_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| DbError::InvalidOperation("perfil não encontrado".to_string()))?;
-
-        let mut p_stmt = conn.prepare(
-            "SELECT device_id, config_kind, payload_json FROM peripheral_configs WHERE profile_id = ?1",
-        )?;
-        let periphs = p_stmt
-            .query_map(params![profile_id], |r| {
-                let raw: String = r.get(2)?;
-                let val: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
-                Ok(serde_json::json!({
-                    "device_id": r.get::<_, String>(0)?,
-                    "config_kind": r.get::<_, String>(1)?,
-                    "payload": val,
-                }))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(serde_json::json!({
-            "schema": "controlhub.profile.v1",
-            "profile": { "id": profile_id, "name": name, "description": description },
-            "peripheral_configs": periphs,
-        }))
     }
 }
 

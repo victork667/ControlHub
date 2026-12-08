@@ -1,5 +1,6 @@
 pub mod amd_smu;
 pub mod intel_msr;
+pub mod pawnio;
 pub mod power_plan;
 
 use std::sync::Mutex;

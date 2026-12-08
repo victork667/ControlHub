@@ -35,6 +35,39 @@ impl Drop for ComGuard {
     }
 }
 
+const EQUALIZER_APO_CONFIG_TXT: &str = r"C:\Program Files\EqualizerAPO\config\config.txt";
+
+/// Verifica se EqualizerAPO está instalado e se `config.txt` inclui o arquivo de EQ do ControlHub.
+pub fn check_equalizer_apo_status() -> (bool, bool) {
+    let apo_path = Path::new(EQUALIZER_APO_CONFIG_TXT);
+    if !apo_path.is_file() {
+        return (false, false);
+    }
+    let linked = std::fs::read_to_string(apo_path)
+        .map(|txt| txt.to_ascii_lowercase().contains("controlhub_eq.txt"))
+        .unwrap_or(false);
+    (true, linked)
+}
+
+fn ensure_apo_config_linked(eq_path: &Path) -> bool {
+    let apo_path = Path::new(EQUALIZER_APO_CONFIG_TXT);
+    if !apo_path.is_file() {
+        return false;
+    }
+    let Ok(existing) = std::fs::read_to_string(apo_path) else {
+        return false;
+    };
+    if existing.to_ascii_lowercase().contains("controlhub_eq.txt") {
+        return true;
+    }
+    let line = format!("\nInclude: {}\n", eq_path.display());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(apo_path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()))
+        .is_ok()
+}
+
 /// Controlador nativo de endpoints de áudio via Windows Core Audio API + gerador de filtro APO.
 pub struct CoreAudioController;
 
@@ -44,8 +77,7 @@ impl CoreAudioController {
         let _com = ComGuard::new();
         let (out_name, master_vol, master_muted) = read_endpoint(eRender).unwrap_or((None, 100, false));
         let (in_name, mic_vol, mic_muted) = read_endpoint(eCapture).unwrap_or((None, 100, false));
-        let equalizer_apo_installed =
-            Path::new(r"C:\Program Files\EqualizerAPO\config\config.txt").is_file();
+        let (equalizer_apo_installed, equalizer_apo_linked) = check_equalizer_apo_status();
 
         AudioDeviceState {
             default_output_name: out_name,
@@ -55,10 +87,11 @@ impl CoreAudioController {
             mic_volume_pct: mic_vol,
             mic_muted,
             equalizer_apo_installed,
+            equalizer_apo_linked,
         }
     }
 
-    /// Aplica volume master, volume de microfone e grava filtro paramétrico 10 bandas.
+    /// Aplica volume master, volume de microfone, grava EQ 10 bandas e vincula ao EqualizerAPO se presente.
     pub fn apply(cfg: &AudioConfig, data_dir: &Path) -> Result<AudioDeviceState, String> {
         let _com = ComGuard::new();
 
@@ -72,6 +105,7 @@ impl CoreAudioController {
             std::fs::create_dir_all(parent).map_err(|e| format!("erro ao criar pasta EQ: {e}"))?;
         }
         std::fs::write(&eq_path, eq_text).map_err(|e| format!("erro ao gravar EQ APO: {e}"))?;
+        let _ = ensure_apo_config_linked(&eq_path);
 
         Ok(Self::read_state())
     }

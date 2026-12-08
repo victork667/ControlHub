@@ -171,6 +171,8 @@ pub struct AudioDeviceState {
     pub mic_volume_pct: u8,
     pub mic_muted: bool,
     pub equalizer_apo_installed: bool,
+    #[serde(default)]
+    pub equalizer_apo_linked: bool,
 }
 
 /// Payload para criação de novo perfil unificado.
@@ -301,6 +303,24 @@ pub struct HealthReport {
     pub watchdog_status: WatchdogStatus,
     pub active_profile_id: String,
     pub loaded_backends: Vec<DriverBackend>,
+    #[serde(default)]
+    pub is_elevated: bool,
+    #[serde(default)]
+    pub running_as_service: bool,
+}
+
+/// Estado real do ambiente local (privilégios, serviço Windows, PawnIO e EqualizerAPO).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentStatus {
+    pub service_elevated: bool,
+    pub service_scm_installed: bool,
+    pub service_scm_running: bool,
+    pub pawnio_installed: bool,
+    pub pawnio_lib_present: bool,
+    pub pawnio_modules_present: bool,
+    pub equalizer_apo_installed: bool,
+    pub equalizer_apo_linked: bool,
+    pub eq_config_path: String,
 }
 
 /// Códigos de erro padronizados JSON-RPC 2.0 do ControlHub.

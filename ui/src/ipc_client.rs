@@ -3,14 +3,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shared_types::{
     AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, CpuPowerConfig,
-    CpuPowerState, CreateProfileParams, DeviceInfo, GpuOcConfig, HealthReport, KeyboardConfig,
-    MacroDefinition, MacroStep, MonitorInfo, MouseConfig, ProfileSummary, RpcRequest, RpcResponse,
-    TelemetrySnapshot, WindowsKeyboardState, WindowsMouseState, DEFAULT_PIPE_NAME,
-    MAX_IPC_FRAME_BYTES,
+    CpuPowerState, CreateProfileParams, DeviceInfo, EnvironmentStatus, GpuOcConfig, HealthReport,
+    KeyboardConfig, MacroDefinition, MacroStep, MonitorInfo, MouseConfig, ProfileSummary,
+    RpcRequest, RpcResponse, TelemetrySnapshot, WindowsKeyboardState, WindowsMouseState,
+    DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::ClientOptions;
+use windows::core::{w, PCWSTR};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 static AUTO_SPAWN_ATTEMPTED: AtomicBool = AtomicBool::new(false);
@@ -62,6 +65,13 @@ impl ServicePipeClient {
             }
             Err(err) => Err(err),
         }
+    }
+
+    pub async fn get_environment_status(&self) -> Result<EnvironmentStatus, IpcClientError> {
+        let val = self
+            .send_rpc("system.environment", serde_json::json!({}))
+            .await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
     }
 
     pub async fn list_profiles(&self) -> Result<Vec<ProfileSummary>, IpcClientError> {
@@ -326,6 +336,39 @@ impl ServicePipeClient {
         Ok(path.display().to_string())
     }
 
+    pub async fn import_profile_from_input(
+        &self,
+        path_or_json: String,
+    ) -> Result<ProfileSummary, IpcClientError> {
+        let trimmed = path_or_json.trim();
+        if trimmed.is_empty() {
+            return Err(IpcClientError::Protocol(
+                "Informe o caminho do arquivo .controlhub.json ou cole o JSON".to_string(),
+            ));
+        }
+        let raw_json = if trimmed.starts_with('{') {
+            trimmed.to_string()
+        } else {
+            let candidate = std::path::PathBuf::from(trimmed);
+            let resolved = if candidate.is_file() {
+                candidate
+            } else if let Ok(home) = std::env::var("USERPROFILE") {
+                std::path::PathBuf::from(home).join("Downloads").join(trimmed)
+            } else {
+                candidate
+            };
+            std::fs::read_to_string(&resolved).map_err(|e| {
+                IpcClientError::Protocol(format!("Falha ao ler '{}': {e}", resolved.display()))
+            })?
+        };
+        let bundle: serde_json::Value = serde_json::from_str(&raw_json)
+            .map_err(|e| IpcClientError::Protocol(format!("JSON inválido: {e}")))?;
+        let val = self
+            .send_rpc("profile.import", serde_json::json!({ "bundle": bundle }))
+            .await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
     /// Envia uma requisição JSON-RPC 2.0 enquadrada (`u32_le + JSON`) e lê a resposta.
     pub async fn send_rpc(
         &self,
@@ -377,9 +420,16 @@ impl ServicePipeClient {
             .map_err(|e| IpcClientError::Protocol(e.to_string()))?;
 
         if let Some(err) = resp.error {
+            let detailed = err
+                .data
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str())
+                .map(|r| format!("{}: {r}", err.message))
+                .unwrap_or(err.message);
             return Err(IpcClientError::Rpc {
                 code: err.code,
-                message: err.message,
+                message: detailed,
             });
         }
 
@@ -402,4 +452,94 @@ fn try_spawn_sibling_service() -> bool {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .is_ok()
+}
+
+/// Solicita UAC padrão do Windows para reiniciar o `controlhub-service.exe` elevado.
+pub fn request_service_elevation_uac() -> Result<(), String> {
+    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe_path
+        .parent()
+        .ok_or_else(|| "diretório da UI indisponível".to_string())?;
+    let service_exe = dir.join("controlhub-service.exe");
+    if !service_exe.is_file() {
+        return Err(format!(
+            "Binário '{}' não encontrado.",
+            service_exe.display()
+        ));
+    }
+
+    let file_w: Vec<u16> = service_exe
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir_w: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(file_w.as_ptr()),
+            w!("--replace"),
+            PCWSTR(dir_w.as_ptr()),
+            SW_HIDE,
+        )
+    };
+    if (h.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err("Solicitação UAC cancelada ou recusada pelo usuário.".to_string())
+    }
+}
+
+/// Abre `scripts/setup-environment.ps1` com UAC para instalar PawnIO, EqualizerAPO e ControlHubService.
+pub fn launch_setup_environment_uac() -> Result<(), String> {
+    let exe_path = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut script_path = None;
+    let mut cur = exe_path.parent();
+    while let Some(dir) = cur {
+        let cand = dir.join("scripts").join("setup-environment.ps1");
+        if cand.is_file() {
+            script_path = Some(cand);
+            break;
+        }
+        cur = dir.parent();
+    }
+    let script = script_path
+        .ok_or_else(|| "Script 'scripts/setup-environment.ps1' não localizado.".to_string())?;
+    let args = format!(
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+        script.display()
+    );
+    let args_w: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+    let dir_w: Vec<u16> = script
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            w!("powershell.exe"),
+            PCWSTR(args_w.as_ptr()),
+            PCWSTR(dir_w.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (h.0 as isize) > 32 {
+        Ok(())
+    } else {
+        Err("Execução elevada do instalador cancelada pelo usuário.".to_string())
+    }
 }

@@ -2,32 +2,35 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use iced::widget::{
-    button, canvas, column, container, horizontal_space, mouse_area, progress_bar, row, rule,
-    scrollable, text, vertical_space, Space,
+    button, canvas, column, container, horizontal_space, mouse_area, row, rule, text,
+    vertical_space, Space,
 };
 use iced::{window, Alignment, Element, Length, Subscription, Task, Theme};
 use shared_types::{
     AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, CpuPowerConfig,
-    CpuPowerState, DeviceInfo, DeviceKind, FanCurve, FanCurvePoint, GpuOcConfig, HealthReport,
-    KeyboardConfig, MacroDefinition, MacroStep, MonitorInfo, MouseConfig, ProfileSummary,
-    TelemetrySnapshot, WindowsKeyboardState, WindowsMouseState,
+    CpuPowerState, DeviceInfo, DeviceKind, EnvironmentStatus, FanCurve, FanCurvePoint, GpuOcConfig,
+    HealthReport, KeyboardConfig, MacroDefinition, MacroStep, MonitorInfo, MouseConfig,
+    ProfileSummary, TelemetrySnapshot, WindowsKeyboardState, WindowsMouseState,
 };
 
 use crate::icons;
-use crate::ipc_client::{IpcClientError, ServicePipeClient};
+use crate::ipc_client::{
+    launch_setup_environment_uac, request_service_elevation_uac, IpcClientError, ServicePipeClient,
+};
 use crate::macro_engine::{execute_steps, MacroRuntime};
 use crate::theme::{
-    app_root_style, card_style, headerbar_style, hero_card_style, logo_badge_style,
-    nav_button_style, pill_badge_style, progress_bar_style, rule_style, secondary_button_style,
-    sidebar_style, status_dot_style, window_control_style, AppThemeMode, FONT_MONO,
-    FONT_MONO_BOLD, FONT_UI_BOLD, FONT_UI_SEMIBOLD,
+    app_root_style, headerbar_style, logo_badge_style, nav_button_style, pill_badge_style,
+    rule_style, secondary_button_style, sidebar_style, status_dot_style, window_control_style,
+    AppThemeMode, FONT_MONO, FONT_MONO_BOLD, FONT_UI_BOLD, FONT_UI_SEMIBOLD,
 };
+use crate::tray::{SystemTray, TrayCommand};
+use crate::views::dashboard::{self, DashboardProps};
 use crate::views::overclock_cpu::{self, OverclockCpuState};
 use crate::views::overclock_gpu::{self, OverclockGpuState};
 use crate::views::peripherals::{self, PeripheralTab, PeripheralsState};
 use crate::views::profiles::{self, ProfilesState};
 use crate::watcher::{is_panic_hotkey_pressed, ActiveWindowWatcher};
-use crate::widgets::{telemetry_chart, watchdog_modal};
+use crate::widgets::watchdog_modal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -44,6 +47,7 @@ pub enum Message {
     DragWindow,
     MinimizeWindow,
     MaximizeWindow,
+    MinimizeToTray,
     CloseWindow,
     Navigate(Route),
     ToggleTheme,
@@ -52,6 +56,10 @@ pub enum Message {
     TelemetryLoaded(Result<TelemetrySnapshot, IpcClientError>),
     WatchdogSecondTick,
     HealthLoaded(Result<HealthReport, IpcClientError>),
+    EnvironmentLoaded(Result<EnvironmentStatus, IpcClientError>),
+    ElevateServiceUac,
+    DelayedServiceReconnect,
+    LaunchEnvironmentSetup,
     DevicesLoaded(Result<Vec<DeviceInfo>, IpcClientError>),
     ProfilesLoaded(Result<Vec<ProfileSummary>, IpcClientError>),
     AppRulesLoaded(Result<Vec<AppProfileRule>, IpcClientError>),
@@ -128,6 +136,9 @@ pub enum Message {
     AppRuleMutated(Result<(), IpcClientError>),
     ExportProfile(String),
     ProfileExported(Result<String, IpcClientError>),
+    ProfileImportChanged(String),
+    ImportProfile,
+    ProfileImported(Result<ProfileSummary, IpcClientError>),
     MacroNameChanged(String),
     MacroTriggerChanged(String),
     MacroKeysChanged(String),
@@ -143,6 +154,7 @@ pub struct ControlHubApp {
     theme_mode: AppThemeMode,
     client: ServicePipeClient,
     health: Option<HealthReport>,
+    env_status: Option<EnvironmentStatus>,
     devices: Vec<DeviceInfo>,
     profiles: Vec<ProfileSummary>,
     app_rules: Vec<AppProfileRule>,
@@ -155,6 +167,7 @@ pub struct ControlHubApp {
     watchdog_countdown_s: Option<u8>,
     watcher: ActiveWindowWatcher,
     macro_runtime: MacroRuntime,
+    tray: SystemTray,
     peripherals_state: PeripheralsState,
     gpu_state: OverclockGpuState,
     cpu_state: OverclockCpuState,
@@ -172,6 +185,7 @@ impl ControlHubApp {
             theme_mode: AppThemeMode::load_persisted(),
             client: client.clone(),
             health: None,
+            env_status: None,
             devices: Vec::new(),
             profiles: Vec::new(),
             app_rules: Vec::new(),
@@ -184,6 +198,7 @@ impl ControlHubApp {
             watchdog_countdown_s: None,
             watcher: ActiveWindowWatcher::default(),
             macro_runtime: MacroRuntime::default(),
+            tray: SystemTray::spawn(),
             peripherals_state: PeripheralsState::default(),
             gpu_state: OverclockGpuState::default(),
             cpu_state: OverclockCpuState::default(),
@@ -227,9 +242,11 @@ impl ControlHubApp {
         let c7 = client.clone();
         let c8 = client.clone();
         let c9 = client.clone();
-        let c10 = client;
+        let c10 = client.clone();
+        let c11 = client;
         Task::batch([
             Task::perform(async move { c1.fetch_health().await }, Message::HealthLoaded),
+            Task::perform(async move { c11.get_environment_status().await }, Message::EnvironmentLoaded),
             Task::perform(async move { c2.list_devices().await }, Message::DevicesLoaded),
             Task::perform(async move { c3.list_profiles().await }, Message::ProfilesLoaded),
             Task::perform(async move { c4.get_audio_state().await }, Message::AudioStateLoaded),
@@ -279,6 +296,13 @@ impl ControlHubApp {
                     Task::none()
                 }
             }
+            Message::MinimizeToTray => {
+                if let Some(id) = self.window_id {
+                    window::change_mode(id, window::Mode::Hidden)
+                } else {
+                    Task::none()
+                }
+            }
             Message::MaximizeWindow => {
                 if let Some(id) = self.window_id {
                     window::toggle_maximize(id)
@@ -310,6 +334,30 @@ impl ControlHubApp {
                 Self::refresh_task(self.client.clone())
             }
             Message::TelemetryTick => {
+                while let Some(cmd) = self.tray.poll_command() {
+                    match cmd {
+                        TrayCommand::RestoreWindow => {
+                            if let Some(id) = self.window_id {
+                                return Task::batch([
+                                    window::change_mode(id, window::Mode::Windowed),
+                                    window::minimize(id, false),
+                                    window::gain_focus(id),
+                                ]);
+                            }
+                        }
+                        TrayCommand::HideWindow => {
+                            if let Some(id) = self.window_id {
+                                return window::change_mode(id, window::Mode::Hidden);
+                            }
+                        }
+                        TrayCommand::PanicReset => {
+                            return self.update(Message::PanicResetAll);
+                        }
+                        TrayCommand::ExitApp => {
+                            return iced::exit();
+                        }
+                    }
+                }
                 if self.health.is_none() {
                     return Task::none();
                 }
@@ -372,8 +420,10 @@ impl ControlHubApp {
                     let c9 = self.client.clone();
                     let c10 = self.client.clone();
                     let c11 = self.client.clone();
+                    let c12 = self.client.clone();
                     let active_pid = self.active_profile_id();
                     return Task::batch([
+                        Task::perform(async move { c12.get_environment_status().await }, Message::EnvironmentLoaded),
                         Task::perform(async move { c2.list_devices().await }, Message::DevicesLoaded),
                         Task::perform(async move { c3.list_profiles().await }, Message::ProfilesLoaded),
                         Task::perform(async move { c4.get_audio_state().await }, Message::AudioStateLoaded),
@@ -392,6 +442,54 @@ impl ControlHubApp {
                 self.loading = false;
                 self.health = None;
                 self.last_error = Some(err.to_string());
+                Task::none()
+            }
+            Message::EnvironmentLoaded(Ok(env)) => {
+                self.env_status = Some(env);
+                Task::none()
+            }
+            Message::EnvironmentLoaded(Err(_)) => Task::none(),
+            Message::ElevateServiceUac => {
+                match request_service_elevation_uac() {
+                    Ok(()) => {
+                        self.gpu_state.feedback = Some((
+                            "Elevação UAC aceita; reconectando ao serviço privilegiado...".to_string(),
+                            false,
+                        ));
+                        Task::perform(
+                            async {
+                                tokio::time::sleep(Duration::from_millis(1200)).await;
+                            },
+                            |()| Message::DelayedServiceReconnect,
+                        )
+                    }
+                    Err(e) => {
+                        self.gpu_state.feedback = Some((e, true));
+                        Task::none()
+                    }
+                }
+            }
+            Message::DelayedServiceReconnect => {
+                self.health = None;
+                Self::refresh_task(self.client.clone())
+            }
+            Message::LaunchEnvironmentSetup => {
+                match launch_setup_environment_uac() {
+                    Ok(()) => {
+                        let msg = (
+                            "Instalador elevado iniciado (PawnIO + EqualizerAPO + ControlHubService). Conclua a janela PowerShell e clique em 'Atualizar Hardware'.".to_string(),
+                            false,
+                        );
+                        self.peripherals_state.feedback = Some(msg.clone());
+                        self.cpu_state.feedback = Some(msg.clone());
+                        self.gpu_state.feedback = Some(msg);
+                    }
+                    Err(e) => {
+                        let msg = (e, true);
+                        self.peripherals_state.feedback = Some(msg.clone());
+                        self.cpu_state.feedback = Some(msg);
+                    }
+                }
                 Task::none()
             }
             Message::DevicesLoaded(Ok(devices)) => {
@@ -916,12 +1014,12 @@ impl ControlHubApp {
             Message::ProfileCreated(Ok(_)) => {
                 self.profiles_state.new_name.clear();
                 self.profiles_state.new_description.clear();
-                self.profiles_state.feedback = Some("Perfil criado!".to_string());
+                self.profiles_state.feedback = Some(("Perfil criado!".to_string(), false));
                 let c = self.client.clone();
                 Task::perform(async move { c.list_profiles().await }, Message::ProfilesLoaded)
             }
             Message::ProfileCreated(Err(e)) => {
-                self.profiles_state.feedback = Some(format!("Erro ao criar perfil: {e}"));
+                self.profiles_state.feedback = Some((format!("Erro ao criar perfil: {e}"), true));
                 Task::none()
             }
             Message::ActivateProfile(id) => {
@@ -933,11 +1031,10 @@ impl ControlHubApp {
                 Task::perform(async move { c.delete_profile(id).await }, Message::ProfileMutated)
             }
             Message::ProfileMutated(Ok(())) => {
-                let c = self.client.clone();
-                Task::perform(async move { c.list_profiles().await }, Message::ProfilesLoaded)
+                Self::refresh_task(self.client.clone())
             }
             Message::ProfileMutated(Err(e)) => {
-                self.profiles_state.feedback = Some(format!("Erro no perfil: {e}"));
+                self.profiles_state.feedback = Some((format!("Erro no perfil: {e}"), true));
                 Task::none()
             }
             Message::RuleExeChanged(v) => {
@@ -963,7 +1060,7 @@ impl ControlHubApp {
                 Task::perform(async move { c.list_app_rules().await }, Message::AppRulesLoaded)
             }
             Message::AppRuleMutated(Err(e)) => {
-                self.profiles_state.feedback = Some(format!("Erro na regra: {e}"));
+                self.profiles_state.feedback = Some((format!("Erro na regra: {e}"), true));
                 Task::none()
             }
             Message::ExportProfile(id) => {
@@ -971,11 +1068,33 @@ impl ControlHubApp {
                 Task::perform(async move { c.export_profile(id).await }, Message::ProfileExported)
             }
             Message::ProfileExported(Ok(path)) => {
-                self.profiles_state.feedback = Some(format!("Perfil exportado: {path}"));
+                self.profiles_state.feedback = Some((format!("Perfil exportado: {path}"), false));
                 Task::none()
             }
             Message::ProfileExported(Err(e)) => {
-                self.profiles_state.feedback = Some(format!("Erro ao exportar: {e}"));
+                self.profiles_state.feedback = Some((format!("Erro ao exportar: {e}"), true));
+                Task::none()
+            }
+            Message::ProfileImportChanged(v) => {
+                self.profiles_state.import_input = v;
+                Task::none()
+            }
+            Message::ImportProfile => {
+                let raw = self.profiles_state.import_input.clone();
+                let c = self.client.clone();
+                Task::perform(
+                    async move { c.import_profile_from_input(raw).await },
+                    Message::ProfileImported,
+                )
+            }
+            Message::ProfileImported(Ok(prof)) => {
+                self.profiles_state.import_input.clear();
+                self.profiles_state.feedback =
+                    Some((format!("Perfil '{}' importado com sucesso!", prof.name), false));
+                Self::refresh_task(self.client.clone())
+            }
+            Message::ProfileImported(Err(e)) => {
+                self.profiles_state.feedback = Some((format!("Erro ao importar: {e}"), true));
                 Task::none()
             }
             Message::MacroNameChanged(v) => {
@@ -1043,6 +1162,29 @@ impl ControlHubApp {
         .spacing(6)
         .align_y(Alignment::Center);
 
+        let service_elevated = self.health.as_ref().is_some_and(|h| h.is_elevated);
+        let priv_badge = if self.health.is_none() {
+            container(Space::new(0, 0))
+        } else if service_elevated {
+            container(
+                text("ADMIN")
+                    .size(11)
+                    .font(FONT_MONO_BOLD)
+                    .color(t.status_ok),
+            )
+            .padding([3, 9])
+            .style(pill_badge_style(mode))
+        } else {
+            container(
+                text("USER")
+                    .size(11)
+                    .font(FONT_MONO_BOLD)
+                    .color(t.status_warn),
+            )
+            .padding([3, 9])
+            .style(pill_badge_style(mode))
+        };
+
         let drag_region = mouse_area(
             row![
                 container(text("CH").size(11).font(FONT_MONO_BOLD))
@@ -1057,6 +1199,7 @@ impl ControlHubApp {
                 container(status_dot)
                     .padding([3, 9])
                     .style(pill_badge_style(mode)),
+                priv_badge,
                 container(
                     text(format!("PERFIL: {}", self.active_profile_name()))
                         .size(11)
@@ -1076,32 +1219,53 @@ impl ControlHubApp {
             AppThemeMode::Light => icons::moon(13.0, t.text_primary),
         };
 
+        let mut header_controls = row![drag_region];
+        if self.health.is_some() && !service_elevated {
+            header_controls = header_controls.push(
+                button(text("Elevar UAC").size(11).font(FONT_MONO_BOLD))
+                    .padding([5, 10])
+                    .style(secondary_button_style(mode))
+                    .on_press(Message::ElevateServiceUac),
+            );
+        }
         let headerbar = container(
-            row![
-                drag_region,
-                button(
-                    row![theme_icon, text(mode.label()).size(11).font(FONT_MONO_BOLD)]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
+            header_controls
+                .push(
+                    button(
+                        row![theme_icon, text(mode.label()).size(11).font(FONT_MONO_BOLD)]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([5, 10])
+                    .style(secondary_button_style(mode))
+                    .on_press(Message::ToggleTheme),
                 )
-                .padding([5, 10])
-                .style(secondary_button_style(mode))
-                .on_press(Message::ToggleTheme),
-                button(icons::minimize(13.0, t.text_muted))
-                    .padding([6, 10])
-                    .style(window_control_style(mode, false))
-                    .on_press(Message::MinimizeWindow),
-                button(icons::maximize(13.0, t.text_muted))
-                    .padding([6, 10])
-                    .style(window_control_style(mode, false))
-                    .on_press(Message::MaximizeWindow),
-                button(icons::close(13.0, t.text_primary))
-                    .padding([6, 10])
-                    .style(window_control_style(mode, true))
-                    .on_press(Message::CloseWindow),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
+                .push(
+                    button(text("Bandeja").size(11).font(FONT_MONO))
+                        .padding([5, 9])
+                        .style(window_control_style(mode, false))
+                        .on_press(Message::MinimizeToTray),
+                )
+                .push(
+                    button(icons::minimize(13.0, t.text_muted))
+                        .padding([6, 10])
+                        .style(window_control_style(mode, false))
+                        .on_press(Message::MinimizeWindow),
+                )
+                .push(
+                    button(icons::maximize(13.0, t.text_muted))
+                        .padding([6, 10])
+                        .style(window_control_style(mode, false))
+                        .on_press(Message::MaximizeWindow),
+                )
+                .push(
+                    button(icons::close(13.0, t.text_primary))
+                        .padding([6, 10])
+                        .style(window_control_style(mode, true))
+                        .on_press(Message::CloseWindow),
+                )
+                .spacing(6)
+                .align_y(Alignment::Center),
         )
         .padding([8, 14])
         .width(Length::Fill)
@@ -1181,9 +1345,20 @@ impl ControlHubApp {
 
         let live_gpu_temp = self.telemetry_history.back().and_then(|s| s.gpu_temp_c);
         let live_gpu_power = self.telemetry_history.back().and_then(|s| s.gpu_power_w);
+        let live_cpu_temp = self.telemetry_history.back().and_then(|s| s.cpu_temp_c);
+        let service_elevated = self.health.as_ref().is_some_and(|h| h.is_elevated);
 
         let body: Element<'_, Message> = match self.route {
-            Route::Dashboard => self.view_dashboard(),
+            Route::Dashboard => dashboard::view(DashboardProps {
+                health: self.health.as_ref(),
+                env_status: self.env_status.as_ref(),
+                devices: &self.devices,
+                audit_logs: &self.audit_logs,
+                telemetry_history: &self.telemetry_history,
+                telemetry_cache: &self.telemetry_cache,
+                last_error: self.last_error.as_deref(),
+                mode,
+            }),
             Route::Peripherals => peripherals::view(
                 &self.peripherals_state,
                 &self.devices,
@@ -1197,18 +1372,24 @@ impl ControlHubApp {
                 &self.devices,
                 live_gpu_temp,
                 live_gpu_power,
+                service_elevated,
                 self.watchdog_countdown_s.is_some(),
                 mode,
             ),
             Route::OverclockCpu => overclock_cpu::view(
                 &self.cpu_state,
                 &self.devices,
+                live_cpu_temp,
                 self.watchdog_countdown_s.is_some(),
                 mode,
             ),
-            Route::Profiles => {
-                profiles::view(&self.profiles_state, &self.profiles, &self.app_rules, mode)
-            }
+            Route::Profiles => profiles::view(
+                &self.profiles_state,
+                &self.profiles,
+                &self.app_rules,
+                &self.audit_logs,
+                mode,
+            ),
         };
 
         let mut layout = column![header].spacing(18);
@@ -1217,228 +1398,6 @@ impl ControlHubApp {
         }
         layout.push(body).into()
     }
-
-    fn view_dashboard(&self) -> Element<'_, Message> {
-        let mode = self.theme_mode;
-        let t = mode.tokens();
-        let latest = self.telemetry_history.back();
-
-        let cpu_mhz = latest.and_then(|s| s.cpu_avg_clock_mhz).unwrap_or(0);
-        let cpu_usage = latest.and_then(|s| s.cpu_usage_pct).unwrap_or(0);
-        let gpu_temp = latest.and_then(|s| s.gpu_temp_c).unwrap_or(0.0);
-        let gpu_clock = latest.and_then(|s| s.gpu_core_clock_mhz).unwrap_or(0);
-        let gpu_mem = latest.and_then(|s| s.gpu_mem_clock_mhz).unwrap_or(0);
-        let gpu_power = latest.and_then(|s| s.gpu_power_w);
-        let gpu_util = latest.and_then(|s| s.gpu_utilization_pct).unwrap_or(0);
-        let gpu_sub = match gpu_power {
-            Some(w) if w > 0.0 => format!("VRAM: {gpu_mem} MHz • {w:.1} W"),
-            _ => format!("VRAM: {gpu_mem} MHz"),
-        };
-
-        let metrics_row = row![
-            metric_tile(
-                "CPU CLOCK",
-                if cpu_mhz > 0 { format!("{cpu_mhz} MHz") } else { "N/D".to_string() },
-                cpu_usage as f32,
-                &format!("Carga CPU: {cpu_usage}%"),
-                mode,
-            ),
-            metric_tile(
-                "GPU TEMP",
-                if gpu_temp > 0.0 { format!("{gpu_temp:.1} °C") } else { "N/D".to_string() },
-                gpu_temp.clamp(0.0, 100.0),
-                "Sensor térmico NVAPI",
-                mode,
-            ),
-            metric_tile(
-                "GPU CLOCK",
-                if gpu_clock > 0 { format!("{gpu_clock} MHz") } else { "N/D".to_string() },
-                (gpu_clock as f32 / 2800.0 * 100.0).clamp(0.0, 100.0),
-                &gpu_sub,
-                mode,
-            ),
-            metric_tile(
-                "CARGA GPU",
-                format!("{gpu_util}%"),
-                gpu_util as f32,
-                &format!("{} dispositivos", self.devices.len()),
-                mode,
-            ),
-        ]
-        .spacing(12);
-
-        let mut min_t: Option<f32> = None;
-        let mut max_t: Option<f32> = None;
-        for temp in self.telemetry_history.iter().filter_map(|s| s.gpu_temp_c) {
-            min_t = Some(min_t.map_or(temp, |m| m.min(temp)));
-            max_t = Some(max_t.map_or(temp, |m| m.max(temp)));
-        }
-
-        let live_temp_badge = if gpu_temp > 0.0 {
-            format!("ATUAL {gpu_temp:.1}°C")
-        } else {
-            "ATUAL --°C".to_string()
-        };
-        let min_badge = min_t
-            .map(|v| format!("MIN {v:.1}°C"))
-            .unwrap_or_else(|| "MIN --°C".to_string());
-        let max_badge = max_t
-            .map(|v| format!("PICO {v:.1}°C"))
-            .unwrap_or_else(|| "PICO --°C".to_string());
-
-        let chart_card = container(
-            column![
-                row![
-                    text("CURVA TÉRMICA GPU (500ms)").size(12).font(FONT_MONO).color(t.text_muted),
-                    horizontal_space(),
-                    container(text(min_badge).size(11).font(FONT_MONO).color(t.text_muted))
-                        .padding([3, 8])
-                        .style(pill_badge_style(mode)),
-                    container(text(live_temp_badge).size(11).font(FONT_MONO_BOLD))
-                        .padding([3, 9])
-                        .style(pill_badge_style(mode)),
-                    container(text(max_badge).size(11).font(FONT_MONO).color(t.text_muted))
-                        .padding([3, 8])
-                        .style(pill_badge_style(mode)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-                telemetry_chart::view(&self.telemetry_history, &self.telemetry_cache, mode),
-            ]
-            .spacing(10),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(card_style(mode));
-
-        // Coluna Esquerda: Inventário de Hardware
-        let mut dev_col = column![text("HARDWARE & PERIFÉRICOS").size(11).font(FONT_MONO).color(t.text_muted)]
-            .spacing(8)
-            .width(Length::FillPortion(3));
-        if self.devices.is_empty() {
-            dev_col = dev_col.push(
-                container(
-                    text(self.last_error.as_deref().unwrap_or("Nenhum dispositivo listado."))
-                        .size(13)
-                        .color(t.text_muted),
-                )
-                .padding(14)
-                .width(Length::Fill)
-                .style(card_style(mode)),
-            );
-        } else {
-            for d in &self.devices {
-                let tag = match d.kind {
-                    DeviceKind::Keyboard => "TECLADO",
-                    DeviceKind::Mouse => "MOUSE",
-                    DeviceKind::Headset => "ÁUDIO",
-                    DeviceKind::Gpu => "GPU",
-                    DeviceKind::Cpu => "CPU",
-                };
-                dev_col = dev_col.push(
-                    container(
-                        row![
-                            container(text(tag).size(10).font(FONT_MONO_BOLD))
-                                .padding([3, 8])
-                                .style(pill_badge_style(mode)),
-                            text(&d.display_name).size(13).font(FONT_UI_SEMIBOLD),
-                            horizontal_space(),
-                            text(format!("{}:{}", d.vendor_id, d.product_id))
-                                .size(11)
-                                .font(FONT_MONO)
-                                .color(t.text_muted),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding(12)
-                    .width(Length::Fill)
-                    .style(card_style(mode)),
-                );
-            }
-        }
-
-        // Coluna Direita: Saúde & Auditoria
-        let health_info = if let Some(h) = &self.health {
-            format!(
-                "v{} • WAL {} • Watchdog {:?}",
-                h.service_version,
-                if h.sqlite_ok { "OK" } else { "ERR" },
-                h.watchdog_status
-            )
-        } else {
-            "ControlHubService offline".to_string()
-        };
-
-        let mut audit_col = column![
-            text("SISTEMA & AUDITORIA").size(11).font(FONT_MONO).color(t.text_muted),
-            container(
-                column![
-                    text(health_info).size(12).font(FONT_MONO),
-                    rule::Rule::horizontal(1).style(rule_style(mode)),
-                ]
-                .spacing(8),
-            )
-            .padding(14)
-            .width(Length::Fill)
-            .style(card_style(mode)),
-        ]
-        .spacing(8)
-        .width(Length::FillPortion(2));
-
-        let mut logs_box = column![].spacing(6);
-        if self.audit_logs.is_empty() {
-            logs_box = logs_box.push(
-                text("Nenhum evento registrado ainda.").size(12).font(FONT_MONO).color(t.text_muted),
-            );
-        } else {
-            for log in self.audit_logs.iter().take(6) {
-                logs_box = logs_box.push(
-                    text(format!("{} • {}", log.action, log.outcome))
-                        .size(11)
-                        .font(FONT_MONO)
-                        .color(t.text_muted),
-                );
-            }
-        }
-        audit_col = audit_col.push(
-            container(logs_box)
-                .padding(14)
-                .width(Length::Fill)
-                .style(card_style(mode)),
-        );
-
-        scrollable(
-            column![metrics_row, chart_card, row![dev_col, audit_col].spacing(14)].spacing(16),
-        )
-        .height(Length::Fill)
-        .into()
-    }
-}
-
-fn metric_tile<'a>(
-    label: &'a str,
-    value: String,
-    progress_pct: f32,
-    subtitle: &str,
-    mode: AppThemeMode,
-) -> Element<'a, Message> {
-    let t = mode.tokens();
-    container(
-        column![
-            text(label).size(10).font(FONT_MONO).color(t.text_muted),
-            text(value).size(24).font(FONT_MONO_BOLD),
-            progress_bar(0.0..=100.0, progress_pct)
-                .height(4)
-                .style(progress_bar_style(mode)),
-            text(subtitle.to_string()).size(11).color(t.text_muted),
-        ]
-        .spacing(8),
-    )
-    .padding(16)
-    .width(Length::FillPortion(1))
-    .style(hero_card_style(mode))
-    .into()
 }
 
 fn nav_button(

@@ -1,6 +1,9 @@
+use std::f32::consts::FRAC_PI_4;
+
 use iced::font::{Family, Weight};
+use iced::gradient::Linear;
 use iced::widget::{button, checkbox, container, progress_bar, rule, slider, text_input, toggler};
-use iced::{Background, Border, Color, Font, Theme};
+use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector};
 
 pub const FONT_UI_BOLD: Font = Font {
     weight: Weight::Bold,
@@ -38,46 +41,66 @@ impl AppThemeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dark => "CLARO",
-            Self::Light => "ESCURO",
+            Self::Dark => "☀ CLARO",
+            Self::Light => "☾ ESCURO",
         }
     }
 
     pub fn tokens(self) -> ThemeTokens {
         match self {
             Self::Dark => ThemeTokens {
-                bg_root: Color::from_rgb(0.031, 0.031, 0.035),       // #080809
-                bg_header: Color::from_rgb(0.047, 0.047, 0.055),     // #0C0C0E
-                bg_sidebar: Color::from_rgb(0.047, 0.047, 0.055),    // #0C0C0E
-                bg_surface: Color::from_rgb(0.075, 0.075, 0.086),    // #131316
-                bg_elevated: Color::from_rgb(0.125, 0.125, 0.141),   // #202024
-                border: Color::from_rgb(0.157, 0.157, 0.176),        // #28282D
-                border_strong: Color::from_rgb(0.260, 0.260, 0.290), // #42424A
-                text_primary: Color::from_rgb(0.969, 0.969, 0.980),  // #F7F7FA
-                text_muted: Color::from_rgb(0.530, 0.530, 0.570),    // #878791
-                accent_bg: Color::from_rgb(0.969, 0.969, 0.980),     // #F7F7FA
-                accent_fg: Color::from_rgb(0.031, 0.031, 0.035),     // #080809
-                chart_fill: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-                status_ok: Color::from_rgb(0.180, 0.800, 0.443),     // #2ECC71
-                status_warn: Color::from_rgb(0.953, 0.612, 0.071),   // #F39C12
-                status_err: Color::from_rgb(0.920, 0.300, 0.280),    // #EB4D47
+                bg_root_top: Color::from_rgb(0.024, 0.024, 0.028),      // #060607
+                bg_root_bottom: Color::from_rgb(0.055, 0.055, 0.067),   // #0E0E11
+                bg_header_a: Color::from_rgb(0.043, 0.043, 0.051),      // #0B0B0D
+                bg_header_b: Color::from_rgb(0.078, 0.078, 0.090),      // #141417
+                bg_sidebar_top: Color::from_rgb(0.051, 0.051, 0.059),   // #0D0D0F
+                bg_sidebar_bot: Color::from_rgb(0.028, 0.028, 0.033),   // #070708
+                bg_surface_a: Color::from_rgb(0.102, 0.102, 0.118),     // #1A1A1E
+                bg_surface_b: Color::from_rgb(0.059, 0.059, 0.067),     // #0F0F11
+                bg_hero_a: Color::from_rgb(0.133, 0.133, 0.153),        // #222227
+                bg_hero_b: Color::from_rgb(0.067, 0.067, 0.078),        // #111114
+                bg_surface: Color::from_rgb(0.075, 0.075, 0.086),       // #131316
+                bg_elevated: Color::from_rgb(0.145, 0.145, 0.165),      // #25252A
+                border: Color::from_rgb(0.165, 0.165, 0.188),           // #2A2A30
+                border_strong: Color::from_rgb(0.290, 0.290, 0.325),    // #4A4A53
+                text_primary: Color::from_rgb(0.973, 0.973, 0.984),     // #F8F8FB
+                text_muted: Color::from_rgb(0.550, 0.550, 0.595),       // #8C8C98
+                accent_bg: Color::from_rgb(0.973, 0.973, 0.984),        // #F8F8FB
+                accent_bg_dim: Color::from_rgb(0.780, 0.780, 0.820),    // #C7C7D1
+                accent_fg: Color::from_rgb(0.031, 0.031, 0.035),        // #080809
+                chart_grad_top: Color::from_rgba(1.0, 1.0, 1.0, 0.28),
+                chart_grad_bot: Color::from_rgba(1.0, 1.0, 1.0, 0.01),
+                shadow_color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                status_ok: Color::from_rgb(0.180, 0.800, 0.443),        // #2ECC71
+                status_warn: Color::from_rgb(0.953, 0.612, 0.071),      // #F39C12
+                status_err: Color::from_rgb(0.920, 0.300, 0.280),       // #EB4D47
             },
             Self::Light => ThemeTokens {
-                bg_root: Color::from_rgb(0.953, 0.953, 0.961),       // #F3F3F5
-                bg_header: Color::from_rgb(0.980, 0.980, 0.988),     // #FAFAFC
-                bg_sidebar: Color::from_rgb(0.925, 0.925, 0.937),    // #ECECEF
-                bg_surface: Color::from_rgb(1.000, 1.000, 1.000),    // #FFFFFF
-                bg_elevated: Color::from_rgb(0.894, 0.894, 0.910),   // #E4E4E8
-                border: Color::from_rgb(0.835, 0.835, 0.855),        // #D5D5DA
-                border_strong: Color::from_rgb(0.660, 0.660, 0.700), // #A8A8B3
-                text_primary: Color::from_rgb(0.047, 0.047, 0.055),  // #0C0C0E
-                text_muted: Color::from_rgb(0.400, 0.400, 0.440),    // #666670
-                accent_bg: Color::from_rgb(0.055, 0.055, 0.063),     // #0E0E10
-                accent_fg: Color::from_rgb(0.980, 0.980, 0.988),     // #FAFAFC
-                chart_fill: Color::from_rgba(0.05, 0.05, 0.06, 0.10),
-                status_ok: Color::from_rgb(0.086, 0.639, 0.290),     // #16A34A
-                status_warn: Color::from_rgb(0.851, 0.467, 0.024),   // #D97706
-                status_err: Color::from_rgb(0.863, 0.149, 0.149),    // #DC2626
+                bg_root_top: Color::from_rgb(0.929, 0.929, 0.945),      // #EDEDF1
+                bg_root_bottom: Color::from_rgb(0.976, 0.976, 0.984),   // #F9F9FB
+                bg_header_a: Color::from_rgb(0.992, 0.992, 0.996),      // #FDFDFE
+                bg_header_b: Color::from_rgb(0.945, 0.945, 0.961),      // #F1F1F5
+                bg_sidebar_top: Color::from_rgb(0.949, 0.949, 0.961),   // #F2F2F5
+                bg_sidebar_bot: Color::from_rgb(0.898, 0.898, 0.918),   // #E5E5EA
+                bg_surface_a: Color::from_rgb(1.000, 1.000, 1.000),     // #FFFFFF
+                bg_surface_b: Color::from_rgb(0.957, 0.957, 0.969),     // #F4F4F7
+                bg_hero_a: Color::from_rgb(1.000, 1.000, 1.000),        // #FFFFFF
+                bg_hero_b: Color::from_rgb(0.933, 0.933, 0.953),        // #EEEEF3
+                bg_surface: Color::from_rgb(1.000, 1.000, 1.000),       // #FFFFFF
+                bg_elevated: Color::from_rgb(0.890, 0.890, 0.914),      // #E3E3E9
+                border: Color::from_rgb(0.824, 0.824, 0.851),           // #D2D2D9
+                border_strong: Color::from_rgb(0.650, 0.650, 0.695),    // #A6A6B1
+                text_primary: Color::from_rgb(0.047, 0.047, 0.055),     // #0C0C0E
+                text_muted: Color::from_rgb(0.410, 0.410, 0.455),       // #686874
+                accent_bg: Color::from_rgb(0.055, 0.055, 0.063),        // #0E0E10
+                accent_bg_dim: Color::from_rgb(0.220, 0.220, 0.245),    // #38383E
+                accent_fg: Color::from_rgb(0.980, 0.980, 0.988),        // #FAFAFC
+                chart_grad_top: Color::from_rgba(0.05, 0.05, 0.06, 0.24),
+                chart_grad_bot: Color::from_rgba(0.05, 0.05, 0.06, 0.01),
+                shadow_color: Color::from_rgba(0.0, 0.0, 0.0, 0.08),
+                status_ok: Color::from_rgb(0.086, 0.639, 0.290),        // #16A34A
+                status_warn: Color::from_rgb(0.851, 0.467, 0.024),      // #D97706
+                status_err: Color::from_rgb(0.863, 0.149, 0.149),       // #DC2626
             },
         }
     }
@@ -85,9 +108,16 @@ impl AppThemeMode {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
-    pub bg_root: Color,
-    pub bg_header: Color,
-    pub bg_sidebar: Color,
+    pub bg_root_top: Color,
+    pub bg_root_bottom: Color,
+    pub bg_header_a: Color,
+    pub bg_header_b: Color,
+    pub bg_sidebar_top: Color,
+    pub bg_sidebar_bot: Color,
+    pub bg_surface_a: Color,
+    pub bg_surface_b: Color,
+    pub bg_hero_a: Color,
+    pub bg_hero_b: Color,
     pub bg_surface: Color,
     pub bg_elevated: Color,
     pub border: Color,
@@ -95,17 +125,26 @@ pub struct ThemeTokens {
     pub text_primary: Color,
     pub text_muted: Color,
     pub accent_bg: Color,
+    pub accent_bg_dim: Color,
     pub accent_fg: Color,
-    pub chart_fill: Color,
+    pub chart_grad_top: Color,
+    pub chart_grad_bot: Color,
+    pub shadow_color: Color,
     pub status_ok: Color,
     pub status_warn: Color,
     pub status_err: Color,
 }
 
+fn linear_bg(angle_rad: f32, a: Color, b: Color) -> Background {
+    Background::Gradient(Gradient::Linear(
+        Linear::new(Radians(angle_rad)).add_stop(0.0, a).add_stop(1.0, b),
+    ))
+}
+
 pub fn app_root_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let t = mode.tokens();
     move |_| container::Style {
-        background: Some(Background::Color(t.bg_root)),
+        background: Some(linear_bg(FRAC_PI_4 * 3.0, t.bg_root_top, t.bg_root_bottom)),
         text_color: Some(t.text_primary),
         border: Border {
             color: t.border_strong,
@@ -119,7 +158,7 @@ pub fn app_root_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style
 pub fn headerbar_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let t = mode.tokens();
     move |_| container::Style {
-        background: Some(Background::Color(t.bg_header)),
+        background: Some(linear_bg(FRAC_PI_4 * 2.0, t.bg_header_a, t.bg_header_b)),
         text_color: Some(t.text_primary),
         border: Border {
             color: t.border,
@@ -133,7 +172,7 @@ pub fn headerbar_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Styl
 pub fn sidebar_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let t = mode.tokens();
     move |_| container::Style {
-        background: Some(Background::Color(t.bg_sidebar)),
+        background: Some(linear_bg(std::f32::consts::PI, t.bg_sidebar_top, t.bg_sidebar_bot)),
         text_color: Some(t.text_primary),
         border: Border {
             color: t.border,
@@ -147,26 +186,48 @@ pub fn sidebar_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style 
 pub fn card_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let t = mode.tokens();
     move |_| container::Style {
-        background: Some(Background::Color(t.bg_surface)),
+        background: Some(linear_bg(FRAC_PI_4 * 3.0, t.bg_surface_a, t.bg_surface_b)),
         text_color: Some(t.text_primary),
         border: Border {
             color: t.border,
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 12.0.into(),
         },
-        ..Default::default()
+        shadow: Shadow {
+            color: t.shadow_color,
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 14.0,
+        },
+    }
+}
+
+pub fn hero_card_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let t = mode.tokens();
+    move |_| container::Style {
+        background: Some(linear_bg(FRAC_PI_4 * 3.0, t.bg_hero_a, t.bg_hero_b)),
+        text_color: Some(t.text_primary),
+        border: Border {
+            color: t.border_strong,
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: t.shadow_color,
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 16.0,
+        },
     }
 }
 
 pub fn segmented_group_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let t = mode.tokens();
     move |_| container::Style {
-        background: Some(Background::Color(t.bg_root)),
+        background: Some(Background::Color(t.bg_root_top)),
         text_color: Some(t.text_primary),
         border: Border {
             color: t.border,
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 9.0.into(),
         },
         ..Default::default()
     }
@@ -175,34 +236,61 @@ pub fn segmented_group_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container
 pub fn pill_badge_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
     let t = mode.tokens();
     move |_| container::Style {
-        background: Some(Background::Color(t.bg_elevated)),
+        background: Some(linear_bg(FRAC_PI_4 * 3.0, t.bg_elevated, t.bg_surface_b)),
         text_color: Some(t.text_primary),
         border: Border {
             color: t.border_strong,
             width: 1.0,
-            radius: 6.0.into(),
+            radius: 7.0.into(),
         },
         ..Default::default()
     }
 }
 
-pub fn nav_button_style(mode: AppThemeMode, active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn logo_badge_style(mode: AppThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let t = mode.tokens();
+    move |_| container::Style {
+        background: Some(linear_bg(FRAC_PI_4 * 3.0, t.accent_bg, t.accent_bg_dim)),
+        text_color: Some(t.accent_fg),
+        border: Border {
+            color: t.accent_bg,
+            width: 1.0,
+            radius: 7.0.into(),
+        },
+        shadow: Shadow {
+            color: t.shadow_color,
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 8.0,
+        },
+    }
+}
+
+pub fn nav_button_style(
+    mode: AppThemeMode,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     let t = mode.tokens();
     move |_, status| {
         if active {
             button::Style {
-                background: Some(Background::Color(t.accent_bg)),
+                background: Some(linear_bg(FRAC_PI_4 * 2.0, t.accent_bg, t.accent_bg_dim)),
                 text_color: t.accent_fg,
                 border: Border {
                     color: t.accent_bg,
                     width: 1.0,
-                    radius: 7.0.into(),
+                    radius: 8.0.into(),
                 },
-                ..Default::default()
+                shadow: Shadow {
+                    color: t.shadow_color,
+                    offset: Vector::new(0.0, 2.0),
+                    blur_radius: 8.0,
+                },
             }
         } else {
             let bg = match status {
-                button::Status::Hovered | button::Status::Pressed => Some(Background::Color(t.bg_elevated)),
+                button::Status::Hovered | button::Status::Pressed => {
+                    Some(linear_bg(FRAC_PI_4 * 2.0, t.bg_elevated, t.bg_surface))
+                }
                 _ => None,
             };
             button::Style {
@@ -211,7 +299,7 @@ pub fn nav_button_style(mode: AppThemeMode, active: bool) -> impl Fn(&Theme, but
                 border: Border {
                     color: Color::TRANSPARENT,
                     width: 1.0,
-                    radius: 7.0.into(),
+                    radius: 8.0.into(),
                 },
                 ..Default::default()
             }
@@ -221,63 +309,92 @@ pub fn nav_button_style(mode: AppThemeMode, active: bool) -> impl Fn(&Theme, but
 
 pub fn primary_button_style(mode: AppThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
     let t = mode.tokens();
-    move |_, status| {
-        let (bg, border_c) = match status {
-            button::Status::Disabled => (t.bg_elevated, t.border),
-            button::Status::Hovered => (t.border_strong, t.border_strong),
-            _ => (t.accent_bg, t.accent_bg),
-        };
-        let fg = match status {
-            button::Status::Disabled => t.text_muted,
-            button::Status::Hovered => t.text_primary,
-            _ => t.accent_fg,
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: fg,
+    move |_, status| match status {
+        button::Status::Disabled => button::Style {
+            background: Some(Background::Color(t.bg_elevated)),
+            text_color: t.text_muted,
             border: Border {
-                color: border_c,
+                color: t.border,
                 width: 1.0,
-                radius: 7.0.into(),
+                radius: 8.0.into(),
             },
             ..Default::default()
-        }
+        },
+        button::Status::Hovered | button::Status::Pressed => button::Style {
+            background: Some(linear_bg(FRAC_PI_4 * 2.0, t.accent_bg_dim, t.accent_bg)),
+            text_color: t.accent_fg,
+            border: Border {
+                color: t.accent_bg,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow {
+                color: t.shadow_color,
+                offset: Vector::new(0.0, 3.0),
+                blur_radius: 10.0,
+            },
+        },
+        _ => button::Style {
+            background: Some(linear_bg(FRAC_PI_4 * 2.0, t.accent_bg, t.accent_bg_dim)),
+            text_color: t.accent_fg,
+            border: Border {
+                color: t.accent_bg,
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            shadow: Shadow {
+                color: t.shadow_color,
+                offset: Vector::new(0.0, 2.0),
+                blur_radius: 8.0,
+            },
+        },
     }
 }
 
-pub fn secondary_button_style(mode: AppThemeMode) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn secondary_button_style(
+    mode: AppThemeMode,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     let t = mode.tokens();
     move |_, status| {
         let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => t.bg_elevated,
-            _ => t.bg_surface,
+            button::Status::Hovered | button::Status::Pressed => {
+                linear_bg(FRAC_PI_4 * 3.0, t.bg_elevated, t.bg_surface)
+            }
+            _ => linear_bg(FRAC_PI_4 * 3.0, t.bg_surface_a, t.bg_surface_b),
         };
         button::Style {
-            background: Some(Background::Color(bg)),
+            background: Some(bg),
             text_color: t.text_primary,
             border: Border {
                 color: t.border_strong,
                 width: 1.0,
-                radius: 7.0.into(),
+                radius: 8.0.into(),
             },
             ..Default::default()
         }
     }
 }
 
-pub fn window_control_style(mode: AppThemeMode, is_close: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn window_control_style(
+    mode: AppThemeMode,
+    is_close: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
     let t = mode.tokens();
     move |_, status| {
         let (bg, fg) = match status {
-            button::Status::Hovered | button::Status::Pressed if is_close => (Some(Background::Color(t.status_err)), Color::WHITE),
-            button::Status::Hovered | button::Status::Pressed => (Some(Background::Color(t.bg_elevated)), t.text_primary),
+            button::Status::Hovered | button::Status::Pressed if is_close => {
+                (Some(Background::Color(t.status_err)), Color::WHITE)
+            }
+            button::Status::Hovered | button::Status::Pressed => {
+                (Some(Background::Color(t.bg_elevated)), t.text_primary)
+            }
             _ => (None, t.text_muted),
         };
         button::Style {
             background: bg,
             text_color: fg,
             border: Border {
-                radius: 5.0.into(),
+                radius: 6.0.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -289,20 +406,20 @@ pub fn danger_button_style(mode: AppThemeMode) -> impl Fn(&Theme, button::Status
     let t = mode.tokens();
     move |_, status| {
         let bg = match status {
-            button::Status::Hovered | button::Status::Pressed => t.status_err,
-            _ => t.bg_surface,
+            button::Status::Hovered | button::Status::Pressed => Background::Color(t.status_err),
+            _ => linear_bg(FRAC_PI_4 * 3.0, t.bg_surface_a, t.bg_surface_b),
         };
         let fg = match status {
             button::Status::Hovered | button::Status::Pressed => Color::WHITE,
             _ => t.status_err,
         };
         button::Style {
-            background: Some(Background::Color(bg)),
+            background: Some(bg),
             text_color: fg,
             border: Border {
                 color: t.status_err,
                 width: 1.0,
-                radius: 7.0.into(),
+                radius: 8.0.into(),
             },
             ..Default::default()
         }
@@ -318,15 +435,18 @@ pub fn slider_style(mode: AppThemeMode) -> impl Fn(&Theme, slider::Status) -> sl
         };
         slider::Style {
             rail: slider::Rail {
-                backgrounds: (Background::Color(t.accent_bg), Background::Color(t.border)),
-                width: 4.0,
+                backgrounds: (
+                    linear_bg(FRAC_PI_4 * 2.0, t.accent_bg_dim, t.accent_bg),
+                    Background::Color(t.border),
+                ),
+                width: 5.0,
                 border: Border {
-                    radius: 2.0.into(),
+                    radius: 3.0.into(),
                     ..Default::default()
                 },
             },
             handle: slider::Handle {
-                shape: slider::HandleShape::Circle { radius: 7.0 },
+                shape: slider::HandleShape::Circle { radius: 7.5 },
                 background: Background::Color(handle_bg),
                 border_width: 2.0,
                 border_color: t.bg_surface,
@@ -357,11 +477,12 @@ pub fn toggler_style(mode: AppThemeMode) -> impl Fn(&Theme, toggler::Status) -> 
 pub fn progress_bar_style(mode: AppThemeMode) -> impl Fn(&Theme) -> progress_bar::Style {
     let t = mode.tokens();
     move |_| progress_bar::Style {
-        background: Background::Color(t.bg_elevated),
-        bar: Background::Color(t.accent_bg),
+        background: Background::Color(t.bg_root_top),
+        bar: linear_bg(FRAC_PI_4 * 2.0, t.accent_bg_dim, t.accent_bg),
         border: Border {
+            color: t.border,
+            width: 0.5,
             radius: 3.0.into(),
-            ..Default::default()
         },
     }
 }
@@ -398,7 +519,9 @@ pub fn checkbox_style(mode: AppThemeMode) -> impl Fn(&Theme, checkbox::Status) -
     }
 }
 
-pub fn text_input_style(mode: AppThemeMode) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
+pub fn text_input_style(
+    mode: AppThemeMode,
+) -> impl Fn(&Theme, text_input::Status) -> text_input::Style {
     let t = mode.tokens();
     move |_, status| {
         let border_c = match status {
@@ -407,11 +530,11 @@ pub fn text_input_style(mode: AppThemeMode) -> impl Fn(&Theme, text_input::Statu
             _ => t.border,
         };
         text_input::Style {
-            background: Background::Color(t.bg_root),
+            background: Background::Color(t.bg_root_top),
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: 7.0.into(),
+                radius: 8.0.into(),
             },
             icon: t.text_muted,
             placeholder: t.text_muted,

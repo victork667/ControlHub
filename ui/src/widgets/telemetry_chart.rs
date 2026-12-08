@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke};
+use iced::widget::canvas::{self, Canvas, Fill, Frame, Geometry, Gradient, Path, Stroke};
 use iced::{Element, Length, Point, Rectangle, Renderer, Theme};
 use shared_types::TelemetrySnapshot;
 
@@ -70,7 +70,7 @@ impl<'a> canvas::Program<Message> for TelemetryChartProgram<'a> {
                     })
                     .collect();
 
-                // Área preenchida translúcida sob a curva
+                // Área preenchida com gradiente vertical suave sob a curva
                 let base_y = pad_top + plot_h;
                 let area = Path::new(|b| {
                     b.move_to(Point::new(coords[0].x, base_y));
@@ -80,7 +80,13 @@ impl<'a> canvas::Program<Message> for TelemetryChartProgram<'a> {
                     b.line_to(Point::new(coords[coords.len() - 1].x, base_y));
                     b.close();
                 });
-                frame.fill(&area, t.chart_fill);
+                let area_grad = canvas::gradient::Linear::new(
+                    Point::new(0.0, pad_top),
+                    Point::new(0.0, base_y),
+                )
+                .add_stop(0.0, t.chart_grad_top)
+                .add_stop(1.0, t.chart_grad_bot);
+                frame.fill(&area, Fill::from(Gradient::Linear(area_grad)));
 
                 // Linha principal nítida
                 let line = Path::new(|b| {
@@ -93,7 +99,7 @@ impl<'a> canvas::Program<Message> for TelemetryChartProgram<'a> {
 
                 // Ponto de destaque na amostra atual
                 if let Some(&last) = coords.last() {
-                    frame.fill(&Path::circle(last, 5.5), t.chart_fill);
+                    frame.fill(&Path::circle(last, 6.5), t.chart_grad_top);
                     frame.fill(&Path::circle(last, 3.0), t.accent_bg);
                 }
             } else {

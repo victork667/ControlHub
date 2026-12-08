@@ -1,5 +1,5 @@
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Event, Frame, Geometry, Path, Stroke};
+use iced::widget::canvas::{self, Canvas, Event, Fill, Frame, Geometry, Gradient, Path, Stroke};
 use iced::{Element, Length, Point, Rectangle, Renderer, Theme};
 use shared_types::FanCurvePoint;
 
@@ -149,7 +149,13 @@ impl<'a> canvas::Program<Message> for FanCurveProgram<'a> {
                     b.line_to(Point::new(pts[pts.len() - 1].x, base_y));
                     b.close();
                 });
-                frame.fill(&area, t.chart_fill);
+                let area_grad = canvas::gradient::Linear::new(
+                    Point::new(0.0, PAD_TOP),
+                    Point::new(0.0, base_y),
+                )
+                .add_stop(0.0, t.chart_grad_top)
+                .add_stop(1.0, t.chart_grad_bot);
+                frame.fill(&area, Fill::from(Gradient::Linear(area_grad)));
 
                 let line = Path::new(|b| {
                     b.move_to(pts[0]);

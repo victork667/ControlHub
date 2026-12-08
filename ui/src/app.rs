@@ -14,9 +14,10 @@ use shared_types::{
 
 use crate::ipc_client::{IpcClientError, ServicePipeClient};
 use crate::theme::{
-    app_root_style, card_style, headerbar_style, nav_button_style, pill_badge_style,
-    progress_bar_style, rule_style, secondary_button_style, sidebar_style, window_control_style,
-    AppThemeMode, FONT_MONO, FONT_MONO_BOLD, FONT_UI_BOLD, FONT_UI_SEMIBOLD,
+    app_root_style, card_style, headerbar_style, hero_card_style, logo_badge_style,
+    nav_button_style, pill_badge_style, progress_bar_style, rule_style, secondary_button_style,
+    sidebar_style, window_control_style, AppThemeMode, FONT_MONO, FONT_MONO_BOLD, FONT_UI_BOLD,
+    FONT_UI_SEMIBOLD,
 };
 use crate::views::overclock_cpu::{self, OverclockCpuState};
 use crate::views::overclock_gpu::{self, OverclockGpuState};
@@ -784,7 +785,10 @@ impl ControlHubApp {
 
         let drag_region = mouse_area(
             row![
-                text("controlhub").size(13).font(FONT_MONO_BOLD),
+                container(text("CH").size(11).font(FONT_MONO_BOLD))
+                    .padding([3, 7])
+                    .style(logo_badge_style(mode)),
+                text("ControlHub").size(13).font(FONT_UI_BOLD),
                 text(format!("// {}", route_slug(self.route)))
                     .size(12)
                     .font(FONT_MONO)
@@ -1129,7 +1133,7 @@ fn metric_tile<'a>(
     )
     .padding(16)
     .width(Length::FillPortion(1))
-    .style(card_style(mode))
+    .style(hero_card_style(mode))
     .into()
 }
 

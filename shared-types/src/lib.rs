@@ -204,6 +204,7 @@ pub struct TelemetrySnapshot {
     pub cpu_temp_c: Option<f32>,
     pub cpu_power_w: Option<f32>,
     pub cpu_avg_clock_mhz: Option<u32>,
+    pub cpu_usage_pct: Option<u8>,
     pub gpu_temp_c: Option<f32>,
     pub gpu_hotspot_c: Option<f32>,
     pub gpu_core_clock_mhz: Option<u32>,
@@ -211,6 +212,25 @@ pub struct TelemetrySnapshot {
     pub gpu_power_w: Option<f32>,
     pub gpu_utilization_pct: Option<u8>,
     pub gpu_fan_rpm: Vec<u32>,
+}
+
+/// Passo individual de uma macro de teclado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroStep {
+    pub action: String,
+    pub key: String,
+    pub delay_ms: u32,
+}
+
+/// Definição de macro vinculada a um perfil.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacroDefinition {
+    pub id: String,
+    pub profile_id: String,
+    pub name: String,
+    pub trigger_key: String,
+    pub steps: Vec<MacroStep>,
+    pub repeat_mode: String,
 }
 
 /// Diagnóstico retornado por `system.health`.

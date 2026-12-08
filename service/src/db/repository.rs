@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{params, Connection, OptionalExtension};
 use shared_types::{
     AppProfileRule, AuditLogEntry, CpuOcConfig, DeviceInfo, DeviceKind, DriverBackend,
-    ProfileSummary, WatchdogStatus,
+    MacroDefinition, MacroStep, ProfileSummary, WatchdogStatus,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -466,6 +466,111 @@ impl SqliteRepository {
         }
         Ok(logs)
     }
+
+    /// Salva ou cria uma macro de teclado vinculada a um perfil.
+    pub fn save_macro(
+        &self,
+        profile_id: &str,
+        name: &str,
+        trigger_key: &str,
+        steps: &[MacroStep],
+        repeat_mode: &str,
+    ) -> Result<MacroDefinition, DbError> {
+        let clean_name = name.trim();
+        let clean_trigger = trigger_key.trim();
+        if clean_name.is_empty() || clean_trigger.is_empty() {
+            return Err(DbError::InvalidOperation(
+                "nome e tecla gatilho da macro são obrigatórios".to_string(),
+            ));
+        }
+        let id = Uuid::new_v4().to_string();
+        let steps_json = serde_json::to_string(steps).unwrap_or_else(|_| "[]".to_string());
+        let mode = match repeat_mode {
+            "while_held" | "toggle" => repeat_mode,
+            _ => "once",
+        };
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        conn.execute(
+            "INSERT INTO macros (id, profile_id, name, trigger_key, steps_json, repeat_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, profile_id, clean_name, clean_trigger, steps_json, mode],
+        )?;
+        Ok(MacroDefinition {
+            id,
+            profile_id: profile_id.to_string(),
+            name: clean_name.to_string(),
+            trigger_key: clean_trigger.to_string(),
+            steps: steps.to_vec(),
+            repeat_mode: mode.to_string(),
+        })
+    }
+
+    /// Lista macros de um perfil (ou todas se `profile_id` vazio).
+    pub fn list_macros(&self, profile_id: &str) -> Result<Vec<MacroDefinition>, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, profile_id, name, trigger_key, steps_json, repeat_mode
+             FROM macros WHERE profile_id = ?1 ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |row| {
+            let steps_raw: String = row.get(4)?;
+            let steps: Vec<MacroStep> = serde_json::from_str(&steps_raw).unwrap_or_default();
+            Ok(MacroDefinition {
+                id: row.get(0)?,
+                profile_id: row.get(1)?,
+                name: row.get(2)?,
+                trigger_key: row.get(3)?,
+                steps,
+                repeat_mode: row.get(5)?,
+            })
+        })?;
+        let mut macros = Vec::new();
+        for r in rows {
+            macros.push(r?);
+        }
+        Ok(macros)
+    }
+
+    /// Remove uma macro pelo ID.
+    pub fn delete_macro(&self, macro_id: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        conn.execute("DELETE FROM macros WHERE id = ?1", params![macro_id])?;
+        Ok(())
+    }
+
+    /// Exporta um perfil e seus presets como JSON consolidado.
+    pub fn export_profile_json(&self, profile_id: &str) -> Result<serde_json::Value, DbError> {
+        let conn = self.conn.lock().map_err(|_| DbError::PoisonedLock)?;
+        let (name, description): (String, String) = conn
+            .query_row(
+                "SELECT name, description FROM profiles WHERE id = ?1",
+                params![profile_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| DbError::InvalidOperation("perfil não encontrado".to_string()))?;
+
+        let mut p_stmt = conn.prepare(
+            "SELECT device_id, config_kind, payload_json FROM peripheral_configs WHERE profile_id = ?1",
+        )?;
+        let periphs = p_stmt
+            .query_map(params![profile_id], |r| {
+                let raw: String = r.get(2)?;
+                let val: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+                Ok(serde_json::json!({
+                    "device_id": r.get::<_, String>(0)?,
+                    "config_kind": r.get::<_, String>(1)?,
+                    "payload": val,
+                }))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(serde_json::json!({
+            "schema": "controlhub.profile.v1",
+            "profile": { "id": profile_id, "name": name, "description": description },
+            "peripheral_configs": periphs,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -488,5 +593,25 @@ mod tests {
         assert_eq!(profiles[0].name, "Stock");
         assert!(profiles[0].is_default);
         assert!(profiles[0].is_active);
+
+        let macro_def = repo
+            .save_macro(
+                STOCK_PROFILE_ID,
+                "Compra",
+                "F9",
+                &[MacroStep {
+                    action: "tap".to_string(),
+                    key: "B".to_string(),
+                    delay_ms: 25,
+                }],
+                "once",
+            )
+            .expect("save macro");
+        assert_eq!(repo.list_macros(STOCK_PROFILE_ID).unwrap().len(), 1);
+        repo.delete_macro(&macro_def.id).unwrap();
+        assert_eq!(repo.list_macros(STOCK_PROFILE_ID).unwrap().len(), 0);
+
+        let exported = repo.export_profile_json(STOCK_PROFILE_ID).expect("export");
+        assert_eq!(exported["schema"], "controlhub.profile.v1");
     }
 }

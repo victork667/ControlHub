@@ -3,18 +3,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use shared_types::TelemetrySnapshot;
 
-use crate::hal::cpu::CpuDriver;
+use crate::hal::cpu::{CpuDriver, CpuUsageMeter};
 use crate::hal::gpu::GpuDriver;
 
 /// Coletor de métricas em tempo real de GPU e CPU.
 pub struct TelemetryCollector {
     gpu: Option<Arc<dyn GpuDriver>>,
     cpu: Option<Arc<dyn CpuDriver>>,
+    cpu_meter: CpuUsageMeter,
 }
 
 impl TelemetryCollector {
     pub fn new(gpu: Option<Arc<dyn GpuDriver>>, cpu: Option<Arc<dyn CpuDriver>>) -> Self {
-        Self { gpu, cpu }
+        Self {
+            gpu,
+            cpu,
+            cpu_meter: CpuUsageMeter::default(),
+        }
     }
 
     /// Coleta um snapshot instantâneo de sensores sem bloquear operações de escrita.
@@ -32,6 +37,7 @@ impl TelemetryCollector {
             cpu_temp_c: cpu_t.temp_c,
             cpu_power_w: cpu_t.power_w,
             cpu_avg_clock_mhz: cpu_t.avg_clock_mhz,
+            cpu_usage_pct: self.cpu_meter.sample_pct(),
             gpu_temp_c: gpu_t.temp_c,
             gpu_hotspot_c: gpu_t.hotspot_c,
             gpu_core_clock_mhz: gpu_t.core_clock_mhz,

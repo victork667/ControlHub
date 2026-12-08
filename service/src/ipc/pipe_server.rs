@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use shared_types::{
     AudioConfig, CpuOcConfig, CreateProfileParams, DriverBackend, GpuOcConfig, HealthReport,
-    KeyboardConfig, MouseConfig, RpcErrorCode, RpcRequest, RpcResponse, WatchdogStatus,
+    KeyboardConfig, MacroStep, MouseConfig, RpcErrorCode, RpcRequest, RpcResponse, WatchdogStatus,
     MAX_IPC_FRAME_BYTES,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -142,6 +142,10 @@ pub fn dispatch_request(req: RpcRequest, state: &ServiceState) -> RpcResponse {
         "profile.list_app_rules" => handle_list_app_rules(&req.id, state),
         "profile.delete_app_rule" => handle_delete_app_rule(&req.id, req.params, state),
         "profile.activate_by_app" => handle_activate_by_app(&req.id, req.params, state),
+        "profile.export" => handle_export_profile(&req.id, req.params, state),
+        "macro.list" => handle_list_macros(&req.id, req.params, state),
+        "macro.save" => handle_save_macro(&req.id, req.params, state),
+        "macro.delete" => handle_delete_macro(&req.id, req.params, state),
         "audit.list" => match state.repo.list_recent_audit_logs(20) {
             Ok(logs) => RpcResponse::ok(&req.id, serde_json::json!({ "logs": logs })),
             Err(err) => RpcResponse::err(
@@ -709,6 +713,96 @@ fn handle_activate_by_app(id: &str, params: serde_json::Value, state: &ServiceSt
             RpcResponse::ok(id, serde_json::json!({ "switched": true, "profile_id": profile_id }))
         }
         Ok(None) => RpcResponse::ok(id, serde_json::json!({ "switched": false })),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::InternalError,
+            "INTERNAL_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+fn handle_export_profile(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let Some(profile_id) = params.get("profile_id").and_then(|v| v.as_str()) else {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "field": "profile_id" })),
+        );
+    };
+    match state.repo.export_profile_json(profile_id) {
+        Ok(bundle) => RpcResponse::ok(id, bundle),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+fn handle_list_macros(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let profile_id = params
+        .get("profile_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(crate::db::repository::STOCK_PROFILE_ID);
+    match state.repo.list_macros(profile_id) {
+        Ok(macros) => RpcResponse::ok(id, serde_json::json!({ "macros": macros })),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::InternalError,
+            "INTERNAL_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+fn handle_save_macro(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let profile_id = params
+        .get("profile_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(crate::db::repository::STOCK_PROFILE_ID);
+    let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let trigger = params
+        .get("trigger_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let repeat_mode = params
+        .get("repeat_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("once");
+    let steps: Vec<MacroStep> = params
+        .get("steps")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    match state
+        .repo
+        .save_macro(profile_id, name, trigger, &steps, repeat_mode)
+    {
+        Ok(m) => RpcResponse::ok(id, serde_json::to_value(m).unwrap_or_default()),
+        Err(err) => RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "reason": err.to_string() })),
+        ),
+    }
+}
+
+fn handle_delete_macro(id: &str, params: serde_json::Value, state: &ServiceState) -> RpcResponse {
+    let Some(macro_id) = params.get("macro_id").and_then(|v| v.as_str()) else {
+        return RpcResponse::err(
+            id,
+            RpcErrorCode::ValidationError,
+            "VALIDATION_ERROR",
+            Some(serde_json::json!({ "field": "macro_id" })),
+        );
+    };
+    match state.repo.delete_macro(macro_id) {
+        Ok(()) => RpcResponse::ok(id, serde_json::json!({ "deleted": true })),
         Err(err) => RpcResponse::err(
             id,
             RpcErrorCode::InternalError,

@@ -5,6 +5,7 @@ use iced::{Alignment, Element, Length};
 use shared_types::{AppProfileRule, ProfileSummary};
 
 use crate::app::Message;
+use crate::icons;
 use crate::theme::{
     card_style, danger_button_style, pill_badge_style, primary_button_style, rule_style,
     secondary_button_style, text_input_style, AppThemeMode, FONT_MONO, FONT_MONO_BOLD,
@@ -83,6 +84,12 @@ pub fn view<'a>(
                         .on_press(Message::DeleteProfile(profile.id.clone())),
                 );
             }
+            actions = actions.push(
+                button(text("Exportar").size(12))
+                    .padding([6, 12])
+                    .style(secondary_button_style(mode))
+                    .on_press(Message::ExportProfile(profile.id.clone())),
+            );
 
             list = list.push(
                 container(
@@ -151,8 +158,8 @@ pub fn view<'a>(
                     ]
                     .spacing(2),
                     horizontal_space(),
-                    button(text("×").size(13))
-                        .padding([4, 10])
+                    button(icons::close(12.0, t.status_err))
+                        .padding([6, 9])
                         .style(danger_button_style(mode))
                         .on_press(Message::DeleteAppRule(r.id.clone())),
                 ]

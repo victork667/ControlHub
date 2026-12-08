@@ -3,21 +3,22 @@ use std::time::Duration;
 
 use iced::widget::{
     button, canvas, column, container, horizontal_space, mouse_area, progress_bar, row, rule,
-    scrollable, text, vertical_space,
+    scrollable, text, vertical_space, Space,
 };
 use iced::{window, Alignment, Element, Length, Subscription, Task, Theme};
 use shared_types::{
     AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, DeviceInfo,
-    DeviceKind, FanCurve, FanCurvePoint, GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig,
-    ProfileSummary, TelemetrySnapshot,
+    DeviceKind, FanCurve, FanCurvePoint, GpuOcConfig, HealthReport, KeyboardConfig,
+    MacroDefinition, MouseConfig, ProfileSummary, TelemetrySnapshot,
 };
 
+use crate::icons;
 use crate::ipc_client::{IpcClientError, ServicePipeClient};
 use crate::theme::{
     app_root_style, card_style, headerbar_style, hero_card_style, logo_badge_style,
     nav_button_style, pill_badge_style, progress_bar_style, rule_style, secondary_button_style,
-    sidebar_style, window_control_style, AppThemeMode, FONT_MONO, FONT_MONO_BOLD, FONT_UI_BOLD,
-    FONT_UI_SEMIBOLD,
+    sidebar_style, status_dot_style, window_control_style, AppThemeMode, FONT_MONO,
+    FONT_MONO_BOLD, FONT_UI_BOLD, FONT_UI_SEMIBOLD,
 };
 use crate::views::overclock_cpu::{self, OverclockCpuState};
 use crate::views::overclock_gpu::{self, OverclockGpuState};
@@ -53,6 +54,7 @@ pub enum Message {
     ProfilesLoaded(Result<Vec<ProfileSummary>, IpcClientError>),
     AppRulesLoaded(Result<Vec<AppProfileRule>, IpcClientError>),
     AuditLogsLoaded(Result<Vec<AuditLogEntry>, IpcClientError>),
+    MacrosLoaded(Result<Vec<MacroDefinition>, IpcClientError>),
     AudioStateLoaded(Result<AudioDeviceState, IpcClientError>),
     SelectPeripheralTab(PeripheralTab),
     SelectMouseDevice(String),
@@ -108,6 +110,14 @@ pub enum Message {
     AddAppRule,
     DeleteAppRule(String),
     AppRuleMutated(Result<(), IpcClientError>),
+    ExportProfile(String),
+    ProfileExported(Result<String, IpcClientError>),
+    MacroNameChanged(String),
+    MacroTriggerChanged(String),
+    MacroKeysChanged(String),
+    SaveMacro,
+    DeleteMacro(String),
+    MacroMutated(Result<(), IpcClientError>),
     AutoSwitchedByApp(Result<bool, IpcClientError>),
 }
 
@@ -121,6 +131,7 @@ pub struct ControlHubApp {
     profiles: Vec<ProfileSummary>,
     app_rules: Vec<AppProfileRule>,
     audit_logs: Vec<AuditLogEntry>,
+    macros: Vec<MacroDefinition>,
     audio_state: Option<AudioDeviceState>,
     telemetry_history: VecDeque<TelemetrySnapshot>,
     telemetry_cache: canvas::Cache,
@@ -140,13 +151,14 @@ impl ControlHubApp {
         let app = Self {
             window_id: None,
             route: Route::Dashboard,
-            theme_mode: AppThemeMode::Dark,
+            theme_mode: AppThemeMode::load_persisted(),
             client: client.clone(),
             health: None,
             devices: Vec::new(),
             profiles: Vec::new(),
             app_rules: Vec::new(),
             audit_logs: Vec::new(),
+            macros: Vec::new(),
             audio_state: None,
             telemetry_history: VecDeque::with_capacity(300),
             telemetry_cache: canvas::Cache::default(),
@@ -259,6 +271,7 @@ impl ControlHubApp {
             }
             Message::ToggleTheme => {
                 self.theme_mode = self.theme_mode.toggle();
+                self.theme_mode.persist();
                 self.telemetry_cache.clear();
                 self.gpu_state.fan_cache.clear();
                 Task::none()
@@ -325,12 +338,15 @@ impl ControlHubApp {
                     let c4 = self.client.clone();
                     let c5 = self.client.clone();
                     let c6 = self.client.clone();
+                    let c7 = self.client.clone();
+                    let active_pid = self.active_profile_id();
                     return Task::batch([
                         Task::perform(async move { c2.list_devices().await }, Message::DevicesLoaded),
                         Task::perform(async move { c3.list_profiles().await }, Message::ProfilesLoaded),
                         Task::perform(async move { c4.get_audio_state().await }, Message::AudioStateLoaded),
                         Task::perform(async move { c5.list_app_rules().await }, Message::AppRulesLoaded),
                         Task::perform(async move { c6.list_audit_logs().await }, Message::AuditLogsLoaded),
+                        Task::perform(async move { c7.list_macros(active_pid).await }, Message::MacrosLoaded),
                     ]);
                 }
                 Task::none()
@@ -360,7 +376,9 @@ impl ControlHubApp {
             Message::DevicesLoaded(Err(_)) => Task::none(),
             Message::ProfilesLoaded(Ok(profiles)) => {
                 self.profiles = profiles;
-                Task::none()
+                let pid = self.active_profile_id();
+                let c = self.client.clone();
+                Task::perform(async move { c.list_macros(pid).await }, Message::MacrosLoaded)
             }
             Message::ProfilesLoaded(Err(_)) => Task::none(),
             Message::AppRulesLoaded(Ok(rules)) => {
@@ -373,6 +391,11 @@ impl ControlHubApp {
                 Task::none()
             }
             Message::AuditLogsLoaded(Err(_)) => Task::none(),
+            Message::MacrosLoaded(Ok(macros)) => {
+                self.macros = macros;
+                Task::none()
+            }
+            Message::MacrosLoaded(Err(_)) => Task::none(),
             Message::AudioStateLoaded(Ok(audio)) => {
                 self.peripherals_state.master_vol_pct = audio.master_volume_pct;
                 self.peripherals_state.master_muted = audio.master_muted;
@@ -764,6 +787,58 @@ impl ControlHubApp {
                 self.profiles_state.feedback = Some(format!("Erro na regra: {e}"));
                 Task::none()
             }
+            Message::ExportProfile(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.export_profile(id).await }, Message::ProfileExported)
+            }
+            Message::ProfileExported(Ok(path)) => {
+                self.profiles_state.feedback = Some(format!("Perfil exportado: {path}"));
+                Task::none()
+            }
+            Message::ProfileExported(Err(e)) => {
+                self.profiles_state.feedback = Some(format!("Erro ao exportar: {e}"));
+                Task::none()
+            }
+            Message::MacroNameChanged(v) => {
+                self.peripherals_state.macro_name = v;
+                Task::none()
+            }
+            Message::MacroTriggerChanged(v) => {
+                self.peripherals_state.macro_trigger = v;
+                Task::none()
+            }
+            Message::MacroKeysChanged(v) => {
+                self.peripherals_state.macro_keys = v;
+                Task::none()
+            }
+            Message::SaveMacro => {
+                let pid = self.active_profile_id();
+                let name = self.peripherals_state.macro_name.clone();
+                let trigger = self.peripherals_state.macro_trigger.clone();
+                let keys = self.peripherals_state.macro_keys.clone();
+                let c = self.client.clone();
+                Task::perform(
+                    async move { c.save_macro(pid, name, trigger, keys).await.map(|_| ()) },
+                    Message::MacroMutated,
+                )
+            }
+            Message::DeleteMacro(id) => {
+                let c = self.client.clone();
+                Task::perform(async move { c.delete_macro(id).await }, Message::MacroMutated)
+            }
+            Message::MacroMutated(Ok(())) => {
+                self.peripherals_state.macro_name.clear();
+                self.peripherals_state.macro_trigger.clear();
+                self.peripherals_state.macro_keys.clear();
+                self.peripherals_state.feedback = Some("Macro atualizada!".to_string());
+                let pid = self.active_profile_id();
+                let c = self.client.clone();
+                Task::perform(async move { c.list_macros(pid).await }, Message::MacrosLoaded)
+            }
+            Message::MacroMutated(Err(e)) => {
+                self.peripherals_state.feedback = Some(format!("Erro na macro: {e}"));
+                Task::none()
+            }
             Message::AutoSwitchedByApp(Ok(true)) => {
                 let c = self.client.clone();
                 Task::perform(async move { c.list_profiles().await }, Message::ProfilesLoaded)
@@ -777,11 +852,17 @@ impl ControlHubApp {
         let t = mode.tokens();
 
         // Barra superior CSD estilo Linux (arrastável)
-        let status_dot = if self.health.is_some() {
-            text("● ONLINE").size(11).font(FONT_MONO_BOLD).color(t.status_ok)
+        let (status_color, status_text) = if self.health.is_some() {
+            (t.status_ok, "ONLINE")
         } else {
-            text("● OFFLINE").size(11).font(FONT_MONO_BOLD).color(t.status_err)
+            (t.status_err, "OFFLINE")
         };
+        let status_dot = row![
+            container(Space::new(8, 8)).style(status_dot_style(status_color)),
+            text(status_text).size(11).font(FONT_MONO_BOLD).color(status_color),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
         let drag_region = mouse_area(
             row![
@@ -811,23 +892,32 @@ impl ControlHubApp {
         )
         .on_press(Message::DragWindow);
 
+        let theme_icon = match mode {
+            AppThemeMode::Dark => icons::sun(13.0, t.text_primary),
+            AppThemeMode::Light => icons::moon(13.0, t.text_primary),
+        };
+
         let headerbar = container(
             row![
                 drag_region,
-                button(text(mode.label()).size(11).font(FONT_MONO_BOLD))
-                    .padding([4, 10])
-                    .style(secondary_button_style(mode))
-                    .on_press(Message::ToggleTheme),
-                button(text("—").size(12).font(FONT_MONO))
-                    .padding([4, 10])
+                button(
+                    row![theme_icon, text(mode.label()).size(11).font(FONT_MONO_BOLD)]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(secondary_button_style(mode))
+                .on_press(Message::ToggleTheme),
+                button(icons::minimize(13.0, t.text_muted))
+                    .padding([6, 10])
                     .style(window_control_style(mode, false))
                     .on_press(Message::MinimizeWindow),
-                button(text("□").size(12).font(FONT_MONO))
-                    .padding([4, 10])
+                button(icons::maximize(13.0, t.text_muted))
+                    .padding([6, 10])
                     .style(window_control_style(mode, false))
                     .on_press(Message::MaximizeWindow),
-                button(text("×").size(14).font(FONT_MONO_BOLD))
-                    .padding([3, 10])
+                button(icons::close(13.0, t.text_primary))
+                    .padding([6, 10])
                     .style(window_control_style(mode, true))
                     .on_press(Message::CloseWindow),
             ]
@@ -841,15 +931,15 @@ impl ControlHubApp {
         let sidebar = container(
             column![
                 text("MONITORAMENTO").size(10).font(FONT_MONO).color(t.text_muted),
-                nav_button("▸ Dashboard", Route::Dashboard, self.route, mode),
+                nav_button("Dashboard", Route::Dashboard, self.route, mode),
                 rule::Rule::horizontal(1).style(rule_style(mode)),
                 text("HARDWARE").size(10).font(FONT_MONO).color(t.text_muted),
-                nav_button("▸ Periféricos", Route::Peripherals, self.route, mode),
-                nav_button("▸ Overclock GPU", Route::OverclockGpu, self.route, mode),
-                nav_button("▸ Overclock CPU", Route::OverclockCpu, self.route, mode),
+                nav_button("Periféricos", Route::Peripherals, self.route, mode),
+                nav_button("Overclock GPU", Route::OverclockGpu, self.route, mode),
+                nav_button("Overclock CPU", Route::OverclockCpu, self.route, mode),
                 rule::Rule::horizontal(1).style(rule_style(mode)),
                 text("AUTOMAÇÃO").size(10).font(FONT_MONO).color(t.text_muted),
-                nav_button("▸ Perfis & Apps", Route::Profiles, self.route, mode),
+                nav_button("Perfis & Apps", Route::Profiles, self.route, mode),
                 vertical_space(),
                 rule::Rule::horizontal(1).style(rule_style(mode)),
                 container(
@@ -891,13 +981,18 @@ impl ControlHubApp {
             .spacing(2),
             horizontal_space(),
             button(
-                text(if self.loading {
-                    "Sincronizando..."
-                } else {
-                    "↻ Atualizar Hardware"
-                })
-                .size(12)
-                .font(FONT_UI_SEMIBOLD),
+                row![
+                    icons::refresh(13.0, t.text_primary),
+                    text(if self.loading {
+                        "Sincronizando..."
+                    } else {
+                        "Atualizar Hardware"
+                    })
+                    .size(12)
+                    .font(FONT_UI_SEMIBOLD),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             )
             .padding([8, 14])
             .style(secondary_button_style(mode))
@@ -913,6 +1008,7 @@ impl ControlHubApp {
                 &self.peripherals_state,
                 &self.devices,
                 self.audio_state.as_ref(),
+                &self.macros,
                 mode,
             ),
             Route::OverclockGpu => overclock_gpu::view(
@@ -946,6 +1042,7 @@ impl ControlHubApp {
         let latest = self.telemetry_history.back();
 
         let cpu_mhz = latest.and_then(|s| s.cpu_avg_clock_mhz).unwrap_or(0);
+        let cpu_usage = latest.and_then(|s| s.cpu_usage_pct).unwrap_or(0);
         let gpu_temp = latest.and_then(|s| s.gpu_temp_c).unwrap_or(0.0);
         let gpu_clock = latest.and_then(|s| s.gpu_core_clock_mhz).unwrap_or(0);
         let gpu_mem = latest.and_then(|s| s.gpu_mem_clock_mhz).unwrap_or(0);
@@ -955,8 +1052,8 @@ impl ControlHubApp {
             metric_tile(
                 "CPU CLOCK",
                 if cpu_mhz > 0 { format!("{cpu_mhz} MHz") } else { "N/D".to_string() },
-                (cpu_mhz as f32 / 5500.0 * 100.0).clamp(0.0, 100.0),
-                "Frequência média",
+                cpu_usage as f32,
+                &format!("Carga CPU: {cpu_usage}%"),
                 mode,
             ),
             metric_tile(
@@ -983,21 +1080,41 @@ impl ControlHubApp {
         ]
         .spacing(12);
 
+        let mut min_t: Option<f32> = None;
+        let mut max_t: Option<f32> = None;
+        for temp in self.telemetry_history.iter().filter_map(|s| s.gpu_temp_c) {
+            min_t = Some(min_t.map_or(temp, |m| m.min(temp)));
+            max_t = Some(max_t.map_or(temp, |m| m.max(temp)));
+        }
+
         let live_temp_badge = if gpu_temp > 0.0 {
-            format!("{gpu_temp:.1} °C")
+            format!("ATUAL {gpu_temp:.1}°C")
         } else {
-            "-- °C".to_string()
+            "ATUAL --°C".to_string()
         };
+        let min_badge = min_t
+            .map(|v| format!("MIN {v:.1}°C"))
+            .unwrap_or_else(|| "MIN --°C".to_string());
+        let max_badge = max_t
+            .map(|v| format!("PICO {v:.1}°C"))
+            .unwrap_or_else(|| "PICO --°C".to_string());
 
         let chart_card = container(
             column![
                 row![
                     text("CURVA TÉRMICA GPU (500ms)").size(12).font(FONT_MONO).color(t.text_muted),
                     horizontal_space(),
-                    container(text(live_temp_badge).size(12).font(FONT_MONO_BOLD))
-                        .padding([3, 10])
+                    container(text(min_badge).size(11).font(FONT_MONO).color(t.text_muted))
+                        .padding([3, 8])
+                        .style(pill_badge_style(mode)),
+                    container(text(live_temp_badge).size(11).font(FONT_MONO_BOLD))
+                        .padding([3, 9])
+                        .style(pill_badge_style(mode)),
+                    container(text(max_badge).size(11).font(FONT_MONO).color(t.text_muted))
+                        .padding([3, 8])
                         .style(pill_badge_style(mode)),
                 ]
+                .spacing(6)
                 .align_y(Alignment::Center),
                 telemetry_chart::view(&self.telemetry_history, &self.telemetry_cache, mode),
             ]
@@ -1143,12 +1260,27 @@ fn nav_button(
     active: Route,
     mode: AppThemeMode,
 ) -> Element<'_, Message> {
-    button(text(label).size(13).font(FONT_UI_SEMIBOLD))
-        .width(Length::Fill)
-        .padding([9, 12])
-        .style(nav_button_style(mode, target == active))
-        .on_press(Message::Navigate(target))
-        .into()
+    let is_active = target == active;
+    let t = mode.tokens();
+    let icon_color = if is_active { t.accent_fg } else { t.text_primary };
+    let icon = match target {
+        Route::Dashboard => icons::dashboard(15.0, icon_color),
+        Route::Peripherals => icons::peripherals(15.0, icon_color),
+        Route::OverclockGpu => icons::gpu(15.0, icon_color),
+        Route::OverclockCpu => icons::cpu(15.0, icon_color),
+        Route::Profiles => icons::profiles(15.0, icon_color),
+    };
+
+    button(
+        row![icon, text(label).size(13).font(FONT_UI_SEMIBOLD)]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([9, 12])
+    .style(nav_button_style(mode, is_active))
+    .on_press(Message::Navigate(target))
+    .into()
 }
 
 fn route_slug(route: Route) -> &'static str {

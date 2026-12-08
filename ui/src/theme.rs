@@ -41,8 +41,31 @@ impl AppThemeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Dark => "☀ CLARO",
-            Self::Light => "☾ ESCURO",
+            Self::Dark => "CLARO",
+            Self::Light => "ESCURO",
+        }
+    }
+
+    pub fn load_persisted() -> Self {
+        let Some(path) = prefs_path() else {
+            return Self::Dark;
+        };
+        match std::fs::read_to_string(path) {
+            Ok(s) if s.trim() == "light" => Self::Light,
+            _ => Self::Dark,
+        }
+    }
+
+    pub fn persist(self) {
+        if let Some(path) = prefs_path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let val = match self {
+                Self::Dark => "dark",
+                Self::Light => "light",
+            };
+            let _ = std::fs::write(path, val);
         }
     }
 
@@ -133,6 +156,23 @@ pub struct ThemeTokens {
     pub status_ok: Color,
     pub status_warn: Color,
     pub status_err: Color,
+}
+
+fn prefs_path() -> Option<std::path::PathBuf> {
+    std::env::var("LOCALAPPDATA")
+        .ok()
+        .map(|d| std::path::PathBuf::from(d).join("ControlHub").join("theme.pref"))
+}
+
+pub fn status_dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            radius: 4.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 fn linear_bg(angle_rad: f32, a: Color, b: Color) -> Background {

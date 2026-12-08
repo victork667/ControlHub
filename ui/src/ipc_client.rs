@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shared_types::{
     AppProfileRule, AudioConfig, AudioDeviceState, AuditLogEntry, CpuOcConfig, CreateProfileParams,
-    DeviceInfo, GpuOcConfig, HealthReport, KeyboardConfig, MouseConfig, ProfileSummary, RpcRequest,
-    RpcResponse, TelemetrySnapshot, DEFAULT_PIPE_NAME, MAX_IPC_FRAME_BYTES,
+    DeviceInfo, GpuOcConfig, HealthReport, KeyboardConfig, MacroDefinition, MacroStep, MouseConfig,
+    ProfileSummary, RpcRequest, RpcResponse, TelemetrySnapshot, DEFAULT_PIPE_NAME,
+    MAX_IPC_FRAME_BYTES,
 };
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -209,6 +210,75 @@ impl ServicePipeClient {
             .cloned()
             .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
         serde_json::from_value(logs).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn list_macros(&self, profile_id: String) -> Result<Vec<MacroDefinition>, IpcClientError> {
+        let val = self
+            .send_rpc("macro.list", serde_json::json!({ "profile_id": profile_id }))
+            .await?;
+        let macros = val
+            .get("macros")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        serde_json::from_value(macros).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn save_macro(
+        &self,
+        profile_id: String,
+        name: String,
+        trigger_key: String,
+        keys_sequence: String,
+    ) -> Result<MacroDefinition, IpcClientError> {
+        let steps: Vec<MacroStep> = keys_sequence
+            .split('+')
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| MacroStep {
+                action: "tap".to_string(),
+                key: k.to_string(),
+                delay_ms: 25,
+            })
+            .collect();
+        let val = self
+            .send_rpc(
+                "macro.save",
+                serde_json::json!({
+                    "profile_id": profile_id,
+                    "name": name,
+                    "trigger_key": trigger_key,
+                    "steps": steps,
+                    "repeat_mode": "once",
+                }),
+            )
+            .await?;
+        serde_json::from_value(val).map_err(|e| IpcClientError::Protocol(e.to_string()))
+    }
+
+    pub async fn delete_macro(&self, macro_id: String) -> Result<(), IpcClientError> {
+        self.send_rpc("macro.delete", serde_json::json!({ "macro_id": macro_id }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn export_profile(&self, profile_id: String) -> Result<String, IpcClientError> {
+        let val = self
+            .send_rpc("profile.export", serde_json::json!({ "profile_id": profile_id }))
+            .await?;
+        let name = val
+            .get("profile")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("profile")
+            .replace(' ', "_");
+        let dir = std::env::var("USERPROFILE")
+            .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let path = dir.join(format!("{name}.controlhub.json"));
+        let pretty = serde_json::to_string_pretty(&val)
+            .map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        std::fs::write(&path, pretty).map_err(|e| IpcClientError::Protocol(e.to_string()))?;
+        Ok(path.display().to_string())
     }
 
     /// Envia uma requisição JSON-RPC 2.0 enquadrada (`u32_le + JSON`) e lê a resposta.

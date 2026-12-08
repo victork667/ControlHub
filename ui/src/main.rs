@@ -1,4 +1,5 @@
 mod app;
+mod icons;
 mod ipc_client;
 mod theme;
 mod views;

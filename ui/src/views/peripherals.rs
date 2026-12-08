@@ -1,15 +1,16 @@
 use iced::widget::{
     button, column, container, horizontal_space, progress_bar, row, rule, scrollable, slider,
-    text, toggler, vertical_slider,
+    text, text_input, toggler, vertical_slider,
 };
 use iced::{Alignment, Element, Length};
-use shared_types::{AudioDeviceState, DeviceInfo, DeviceKind, EQ_BAND_FREQUENCIES_HZ};
+use shared_types::{AudioDeviceState, DeviceInfo, DeviceKind, MacroDefinition, EQ_BAND_FREQUENCIES_HZ};
 
 use crate::app::Message;
+use crate::icons;
 use crate::theme::{
-    card_style, nav_button_style, pill_badge_style, primary_button_style, progress_bar_style,
-    rule_style, secondary_button_style, segmented_group_style, slider_style, toggler_style,
-    AppThemeMode, FONT_MONO, FONT_MONO_BOLD, FONT_UI_SEMIBOLD,
+    card_style, danger_button_style, nav_button_style, pill_badge_style, primary_button_style,
+    progress_bar_style, rule_style, secondary_button_style, segmented_group_style, slider_style,
+    text_input_style, toggler_style, AppThemeMode, FONT_MONO, FONT_MONO_BOLD, FONT_UI_SEMIBOLD,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,9 @@ pub struct PeripheralsState {
     pub kb_brightness_pct: u8,
     pub kb_rgb_mode: String,
     pub kb_rgb_hex: String,
+    pub macro_name: String,
+    pub macro_trigger: String,
+    pub macro_keys: String,
     pub master_vol_pct: u8,
     pub master_muted: bool,
     pub mic_vol_pct: u8,
@@ -52,6 +56,9 @@ impl Default for PeripheralsState {
             kb_brightness_pct: 80,
             kb_rgb_mode: "static".to_string(),
             kb_rgb_hex: "#FFFFFF".to_string(),
+            macro_name: String::new(),
+            macro_trigger: String::new(),
+            macro_keys: String::new(),
             master_vol_pct: 80,
             master_muted: false,
             mic_vol_pct: 85,
@@ -67,6 +74,7 @@ pub fn view<'a>(
     state: &'a PeripheralsState,
     devices: &'a [DeviceInfo],
     audio: Option<&'a AudioDeviceState>,
+    macros: &'a [MacroDefinition],
     mode: AppThemeMode,
 ) -> Element<'a, Message> {
     let t = mode.tokens();
@@ -83,7 +91,7 @@ pub fn view<'a>(
 
     let panel: Element<'a, Message> = match state.active_tab {
         PeripheralTab::Mouse => view_mouse(state, devices, mode),
-        PeripheralTab::Keyboard => view_keyboard(state, devices, mode),
+        PeripheralTab::Keyboard => view_keyboard(state, devices, macros, mode),
         PeripheralTab::Audio => view_audio(state, audio, mode),
     };
 
@@ -251,6 +259,7 @@ fn view_mouse<'a>(
 fn view_keyboard<'a>(
     state: &'a PeripheralsState,
     devices: &'a [DeviceInfo],
+    macros: &'a [MacroDefinition],
     mode: AppThemeMode,
 ) -> Element<'a, Message> {
     let t = mode.tokens();
@@ -358,6 +367,62 @@ fn view_keyboard<'a>(
     .width(Length::Fill)
     .style(card_style(mode));
 
+    let mut macro_rows = column![
+        text("MACROS DO PERFIL").size(11).font(FONT_MONO).color(t.text_muted),
+        row![
+            text_input("Nome (ex: Compra Rápida)", &state.macro_name)
+                .padding(8)
+                .style(text_input_style(mode))
+                .on_input(Message::MacroNameChanged)
+                .width(Length::FillPortion(2)),
+            text_input("Gatilho (ex: F9)", &state.macro_trigger)
+                .padding(8)
+                .style(text_input_style(mode))
+                .on_input(Message::MacroTriggerChanged)
+                .width(Length::FillPortion(1)),
+            text_input("Sequência (ex: B + 4 + 2)", &state.macro_keys)
+                .padding(8)
+                .style(text_input_style(mode))
+                .on_input(Message::MacroKeysChanged)
+                .width(Length::FillPortion(2)),
+            button(text("Salvar Macro").size(12).font(FONT_UI_SEMIBOLD))
+                .padding([8, 14])
+                .style(secondary_button_style(mode))
+                .on_press(Message::SaveMacro),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10);
+
+    for m in macros {
+        let seq: Vec<&str> = m.steps.iter().map(|s| s.key.as_str()).collect();
+        macro_rows = macro_rows.push(
+            row![
+                container(text(&m.trigger_key).size(11).font(FONT_MONO_BOLD))
+                    .padding([3, 8])
+                    .style(pill_badge_style(mode)),
+                text(&m.name).size(13).font(FONT_UI_SEMIBOLD),
+                text(format!("-> {}", seq.join(" + ")))
+                    .size(12)
+                    .font(FONT_MONO)
+                    .color(t.text_muted),
+                horizontal_space(),
+                button(icons::close(12.0, t.status_err))
+                    .padding([5, 8])
+                    .style(danger_button_style(mode))
+                    .on_press(Message::DeleteMacro(m.id.clone())),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let macros_card = container(macro_rows)
+        .padding(18)
+        .width(Length::Fill)
+        .style(card_style(mode));
+
     let footer = row![
         horizontal_space(),
         button(text("Aplicar Configuração Teclado").size(13).font(FONT_UI_SEMIBOLD))
@@ -366,7 +431,7 @@ fn view_keyboard<'a>(
             .on_press(Message::ApplyKeyboardConfig),
     ];
 
-    column![main_card, footer].spacing(14).into()
+    column![main_card, macros_card, footer].spacing(14).into()
 }
 
 fn view_audio<'a>(

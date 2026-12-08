@@ -1,13 +1,49 @@
 pub mod amd_smu;
 pub mod intel_msr;
 
+use std::sync::Mutex;
+
 use shared_types::{CpuOcConfig, DeviceInfo, DeviceKind, DriverBackend};
 use windows::core::w;
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, FILETIME};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
+use windows::Win32::System::Threading::GetSystemTimes;
+
+/// Medidor incremental de uso percentual de CPU via `GetSystemTimes`.
+#[derive(Default)]
+pub struct CpuUsageMeter {
+    prev: Mutex<Option<(u64, u64, u64)>>,
+}
+
+impl CpuUsageMeter {
+    pub fn sample_pct(&self) -> Option<u8> {
+        let mut idle = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).ok()?;
+        }
+        let i = ((idle.dwHighDateTime as u64) << 32) | (idle.dwLowDateTime as u64);
+        let k = ((kernel.dwHighDateTime as u64) << 32) | (kernel.dwLowDateTime as u64);
+        let u = ((user.dwHighDateTime as u64) << 32) | (user.dwLowDateTime as u64);
+
+        let mut guard = self.prev.lock().ok()?;
+        let prev = *guard;
+        *guard = Some((i, k, u));
+
+        let (pi, pk, pu) = prev?;
+        let d_idle = i.saturating_sub(pi);
+        let d_total = k.saturating_sub(pk) + u.saturating_sub(pu);
+        if d_total == 0 {
+            return None;
+        }
+        let busy = d_total.saturating_sub(d_idle);
+        Some(((busy * 100) / d_total).min(100) as u8)
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
